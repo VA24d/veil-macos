@@ -1,75 +1,87 @@
-# Project Veil
+<p align="center"><img src="docs/assets/logo.svg" alt="veil" width="140"></p>
 
-Keep your personal information out of AI chats and coding agents by **translating it into a
-consistent fake persona** before text leaves your machine, and translating the answers back.
+# veil-macos
+
+Keep your personal information out of AI chats and coding agents on your Mac. veil
+**translates it into a consistent fake persona** before text leaves the machine, and translates
+the answers back.
 
 "Jane" always becomes "Alex", her university becomes another university, and her username,
-email, home path and roll number all become matching fakes. The AI still gives useful answers
+email, home folder and roll number all become matching fakes. The AI still gives useful answers
 about "Alex"; you get them back with your real details restored.
 
-> **Status: v0.1.0 in progress.** The encrypted persona, the translation engine, the clipboard
-> hotkeys and "veil ON" (every copy sanitized automatically) work on KDE Plasma 6 / Wayland.
-> Still to come before the release: testing on the chat sites themselves (milestone M4).
-> **macOS:** the same features except sanitize-then-paste, through the Keychain, the pasteboard
-> and launchd ([`docs/macos.md`](docs/macos.md)).
-> **Getting started:** [`doc/guides/getting-started.md`](doc/guides/getting-started.md).
+veil-macos is the macOS port of [Project Veil](https://github.com/AryanilPanja/Project-Veil) by
+Aryanil Panja. The code is shared with Linux; this README covers the Mac.
 
 <p align="center">
-  <img src="docs/assets/translate.svg" alt="veil translate turns Jane Doe's name, GitHub handle, email, home directory and hometown into Alex Smith's; veil reverse restores them" width="640"><br>
-  <img src="docs/assets/audit.svg" alt="veil audit lists where real details are, by line, column and field path, without printing them" width="420">
+  <img src="docs/assets/translate-macos.svg" alt="veil translate turns Jane Doe's name, GitHub handle, email, home folder and hometown into Alex Smith's; veil reverse restores them" width="640"><br>
+  <img src="docs/assets/audit-macos.svg" alt="veil audit lists where real details are, by line, column and field path, without printing them" width="420">
 </p>
 
 The persona in these screenshots is the synthetic one from the test suite.
 
-## Planned releases
-| Release | What |
+## Install and set up
+
+Needs [uv](https://docs.astral.sh/uv/) (it installs Python 3.13). Nothing else: the Keychain,
+the pasteboard, notifications and the RAM disk come with macOS.
+
+```bash
+uv tool install git+https://github.com/VA24d/veil-macos
+cp persona.example.yaml persona.yaml     # from the repository; fill in real and fake values
+veil persona import persona.yaml         # checks it, encrypts it, puts the key in the Keychain
+rm persona.yaml                          # import leaves the plaintext file in place
+veil install-shortcuts                   # prints the Shortcuts.app steps
+veil on                                  # every copy is sanitized until `veil off`
+```
+
+- Allow notifications for "Script Editor" in System Settings > Notifications. veil's banners
+  come from it; the ask-before-send dialog appears either way.
+- Change the persona later with `veil persona edit`. The decrypted copy exists only on a RAM disk
+  while your editor is open.
+
+## Hotkeys
+
+`veil install-shortcuts` prints one Shortcuts.app shortcut per line:
+
+| Keys | What it does |
 |---|---|
-| **v0.1.0** | Web chats (claude.ai, ChatGPT, Gemini, any site): a clipboard hotkey sanitizes text before you paste; another restores real details in a copied answer. Plus a `veil` CLI (`veil translate`, `veil reverse`) |
-| v0.2.0 | A local proxy for Claude Code: translates every request, including file contents and tool output, and reverse-translates the agent's tool calls so it keeps working on your real files |
-| Later | Detection of unknown names, a browser extension, other agents |
+| Control+Option+V | sanitize the clipboard: real details out, fake persona in |
+| Control+Option+E | restore real details in a copied answer |
+| Control+Option+K | veil ON / OFF (OFF asks for one click) |
 
-## How it works (in short)
-- **Your persona** (real ↔ fake mapping) is stored **encrypted** on your machine (age encryption,
-  key in your desktop keyring: KDE Wallet or another Secret Service on Linux, the login Keychain on
-  macOS) and is never sent anywhere.
-- Every real form maps to exactly one fake form (a strict one-to-one mapping), so translation
-  is reversible.
-- Matching is Unicode-aware: case-insensitive, robust to invisible characters and full-width
-  letters, and handles Indic scripts and Hangul correctly, including decomposed (NFD) text as
-  macOS produces it (names inside longer words are not matched).
-- Failures are **fail-closed**: on any error veil blocks or clears rather than sending real data.
+Sanitize-then-paste is not available on macOS yet: it needs synthetic key presses, which need
+the Accessibility permission (see [docs/macos.md](docs/macos.md)).
 
-## Platform support
+## In a terminal or a script
 
-Veil is built and tested first on **Linux, KDE Plasma 6 on Wayland** (Fedora). macOS runs the
-same code with small platform backends ([`docs/macos.md`](docs/macos.md)).
+```bash
+veil translate < notes.txt > notes.fake.txt     # real -> fake
+veil reverse < answer.txt                       # fake -> real (for you, never for an agent)
+veil audit < draft.txt                          # where real details are, by field path
+veil status                                     # ON or OFF
+```
 
-**Requirements on Linux:**
-- Linux with systemd: veil keeps temporary plaintext only in your login session's in-memory
-  runtime directory (`/run/user/<uid>`, tmpfs) and refuses to run edits anywhere else.
-- A Secret Service keyring (KDE Wallet, GNOME Keyring or KeePassXC) to hold the encryption key,
-  **or** passphrase mode (no keyring needed; works over ssh, but cannot be used from hotkeys yet).
-- [uv](https://docs.astral.sh/uv/) (installs Python 3.13 for you).
-- For the v0.1 clipboard hotkeys and "veil ON": KDE Plasma 6 on a Wayland session, `wl-clipboard`, `notify-send` (libnotify) and a systemd user session (it runs the copy watcher while veil is ON).
+## How it works on a Mac
 
-**Requirements on macOS:** uv. The Keychain, the pasteboard, notifications and the RAM disk for
-`persona edit` come with macOS; nothing else to install.
+- **Your persona** (the real-to-fake mapping) is encrypted with age. The key is a generic-password
+  item in your login Keychain. Nothing is sent anywhere.
+- **veil ON** starts a launchd agent (`io.github.veil.watch`). The agent reads the pasteboard's change
+  counter every 0.25 s while you use the Mac and every 1 s after a minute idle, and sanitizes each
+  new copy in about 8 ms. `veil off` unloads the agent and deletes the plist.
+- **Rich text**: when an app copies only HTML or RTF, veil converts it to plain text and
+  sanitizes that. **Images**: veil strips their metadata (EXIF, GPS, XMP, PNG text chunks).
+- **Clipboard managers** that honour the [nspasteboard.org](http://nspasteboard.org) markers
+  (Maccy, Raycast, Alfred, Paste) don't keep veil's writes. Copies a password manager marks as
+  concealed are left alone.
+- Every real form maps to exactly one fake form, so translation is reversible. Matching ignores
+  case, invisible characters and full-width letters, handles decomposed (NFD) text as macOS
+  stores it, and is correct for Indic scripts and Hangul. A name inside a longer word is not
+  matched.
+- **Fail closed**: on any error veil clears the clipboard instead of sending real text.
+- Sensitive terms you list (a health condition, for example) can be generalized ("a chronic
+  condition") or trigger an Allow / Generalize / Deny dialog before they are sent.
 
-| Platform | Persona, encryption, CLI (`veil translate`) | Clipboard hotkeys (v0.1) | Claude Code proxy (v0.2) |
-|---|---|---|---|
-| **Linux, KDE Plasma 6, Wayland** | ✅ target, tested | ✅ target (shortcuts installed by `veil install-shortcuts`) | ✅ target |
-| Linux, GNOME, Wayland | 🟡 should work (GNOME Keyring is a Secret Service); untested | ❓ untested: GNOME may not let background tools read the clipboard; shortcuts must be added by hand | 🟡 should work; untested |
-| Linux, other Wayland desktops (Sway, Hyprland…) | 🟡 should work with a Secret Service keyring or passphrase mode | 🟡 likely (they support `wl-clipboard`); shortcuts by hand | 🟡 should work |
-| Linux, X11 session | 🟡 core should work | ❌ not supported (needs `xclip`/`xsel` support) | 🟡 should work |
-| Linux without systemd / no `/run/user` tmpfs | ❌ `persona edit` refuses (no safe place for plaintext) | ❌ | ❌ |
-| macOS (tested on 27, Apple silicon) | ✅ tested (key in the login Keychain, plaintext on a RAM disk) | ✅ sanitize, restore and veil ON (hotkeys through Shortcuts.app, printed by `veil install-shortcuts`); no sanitize-then-paste yet | 🟡 should work (no platform-specific parts); untested |
-| Windows | ❌ not supported yet (uses Unix-only file locking and permissions) | ❌ | ❌ |
-| WSL | ❌ untested; no desktop keyring by default | ❌ | ❌ |
-
-✅ supported and tested · 🟡 expected to work, untested · ❓ unknown · ❌ not supported
-
-The platform-specific parts (file safety, keyring, clipboard, hotkeys) are small modules behind
-shared interfaces; the macOS backends sit next to the Linux ones and are picked at run time.
+Measurements, the backends and the RAM disk: [docs/macos.md](docs/macos.md).
 
 ## Coding agents: `veil agent-guard`
 
@@ -78,7 +90,7 @@ veil agent-guard install    # in a project you open with Claude Code
 ```
 
 - Blocks agents from veil's key, persona, clipboard tools and kill switch, and runs their shell
-  commands in the OS sandbox.
+  commands in the macOS sandbox.
 - Reviews the session's diff before the agent can call the task done: removed or skipped tests,
   weakened asserts, edited expected outputs, changed evaluation or metric code, destructive git
   commands.
@@ -89,50 +101,47 @@ veil agent-guard install    # in a project you open with Claude Code
 - Optional: a model from another family (Gemini through the Antigravity CLI) checks whether
   the diff does what you asked and whether the agent's "done, tests pass" is true.
 
-Details and the incidents it is based on: [`docs/agent-guard.md`](docs/agent-guard.md).
+Details and the incidents it is based on: [docs/agent-guard.md](docs/agent-guard.md).
 
 ## Limits
-Veil **reduces** what you reveal; it does **not** make you anonymous. Your AI account already
-identifies you to the provider, unique content (your actual code or research) can identify you,
-and PDFs are passed through unchanged for now. Images: veil strips their metadata (EXIF, GPS,
-XMP, PNG text chunks) but does not read text inside them.
 
-**Clipboard history (KDE Klipper):** after you sanitize, veil removes your *original* text from
-Klipper's history. Klipper has no "remove one entry" call, so veil rebuilds the history without it:
-your other text entries are kept, but image entries drop out of the history. If that fails, the
-notification warns you. Other clipboard managers are not handled, and when a sanitize is denied or
-fails, the original stays in the history. On macOS, clipboard managers that honour the
-[nspasteboard.org](http://nspasteboard.org) markers skip veil's writes.
+- veil **reduces** what you reveal; it does not make you anonymous. Your AI account already
+  identifies you to the provider, and unique content (your code, your research) can identify
+  you.
+- A paste within 0.25 s of a copy (1 s after an idle minute) can still carry the original. Press
+  Control+Option+V before pasting into a chat if that matters to you.
+- Text inside images is not read, and PDFs pass through unchanged.
+- Tested on macOS 27 on Apple silicon. Older versions are untested.
 
-**macOS copy watcher:** a paste within 0.25 s of a copy can still carry the original
-([details](docs/macos.md#the-copy-watcher)).
+## Linux
+
+The same code runs on Linux (KDE Plasma 6 on Wayland is the tested setup). See
+[Project Veil](https://github.com/AryanilPanja/Project-Veil) for Linux setup and hotkeys.
 
 ## Development
-Requires [uv](https://docs.astral.sh/uv/) (it installs Python 3.13 for you).
 
 ```bash
-uv sync                     # create the environment
-uv run veil --version
-uv run pytest -q            # unit + property tests
+uv sync
 uv run ruff check . && uv run ruff format --check .
+uv run python -m pytest --testmon -q                 # tests your change touches
+uv run python -m pytest --testmon-noselect -n auto   # the full suite, in parallel
 ```
 
-CI runs the same checks on Linux and macOS on every push and pull request
-(`.github/workflows/ci.yml`). Faster local runs: `uv run python -m pytest --testmon -q` (only the
-tests a change touches) and `-n auto` (parallel).
-To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md) first: signed-off commits (DCO), pull
-requests into `main`.
+CI runs lint and the full suite on macOS and Linux. Tests that touch the real Keychain,
+pasteboard and RAM disk are opt-in ([docs/macos.md](docs/macos.md#tests-on-a-mac)). See
+[CONTRIBUTING.md](CONTRIBUTING.md) (signed-off commits), [SECURITY.md](SECURITY.md),
+[docs/release.md](docs/release.md) and [CHANGELOG.md](CHANGELOG.md).
 
-## Privacy rules for contributors
-- Never commit real personal data: not in code, tests, fixtures, logs or commit messages. Tests
-  use a synthetic persona (Jane Doe → Alex Smith).
-- Your real persona file (`persona.yaml`) is git-ignored; `persona.example.yaml` is the blank
-  template.
-- Use your GitHub noreply address as your git commit email.
+Never commit real personal data. Tests use the synthetic persona Jane Doe → Alex Smith.
 
-## Current maintainers
-- Claude (Mastermind + Orchestrator)
-- Me (Dumb Human)
+## License and attribution
 
-## License
-GNU General Public License v3.0 ([LICENSE](LICENSE)), with one additional term under its section 7(b): keep the attribution "Based on Project Veil by Aryanil Panja" and the copyright notices ([NOTICE](NOTICE)).
+GPL-3.0-only with attribution terms under its section 7; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE).
+
+- Project Veil: Copyright (C) 2026 Aryanil Panja and the Project Veil contributors. The macOS
+  port: Copyright (C) 2026 the veil-macos contributors.
+- Every copy and derivative must keep the line "Based on Project Veil by Aryanil Panja
+  (https://github.com/AryanilPanja/Project-Veil)" in its NOTICE and in the legal notices it
+  displays, including `veil --version`. A modified version must say it is modified.
+- Derivatives must stay open source under the same license.
