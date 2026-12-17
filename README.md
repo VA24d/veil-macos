@@ -1,5 +1,7 @@
 # Project Veil
 
+On a Mac? Start with **[README.macos.md](README.macos.md)**.
+
 Keep your personal information out of AI chats and coding agents by **translating it into a
 consistent fake persona** before text leaves your machine, and translating the answers back.
 
