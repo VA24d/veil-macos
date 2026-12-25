@@ -451,3 +451,21 @@ class TestCost:
         elapsed = time.process_time() - start
         assert "".join(out) == engine.reverse(text)
         assert elapsed < 6.0, f"{elapsed:.2f}s of CPU"
+
+
+def test_released_text_is_not_cut_into_a_longer_form():
+    """Only the end of the released text is kept. Cut at the wrong place, "XBartholomew " became
+    "Bartholomew ", a false start of the longer form that hid the short one."""
+    text = FIXTURE.read_text(encoding="utf-8")
+    friend = "  - { real: Ravi Kumar, fake: Om Prakash, relation: friend }"
+    assert friend in text
+    more = (
+        "\n  - { real: Ferdinand Quill, fake: Bartholomew Zork, relation: friend }"
+        "\n  - { real: Tamsin, fake: Zork, relation: friend }"
+    )
+    persona = parse_persona(load_yaml(text.replace(friend, friend + more)))
+    engine = Engine(build_lexicon(flatten(persona)))
+    answer = "see XBartholomew Zork there"
+    assert "Tamsin" in engine.reverse(answer)
+    restorer = TextRestorer(engine)
+    assert "".join(map(restorer.feed, answer)) + restorer.finish() == engine.reverse(answer)

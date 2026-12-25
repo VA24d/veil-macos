@@ -37,7 +37,7 @@ from veil.engine.matcher import Engine, Mapped, RawMatch, _continues
 from veil.text.aho import PatternIndex
 from veil.text.normalize import _HYPHENS, KEPT_FORMAT_CHARS, _lower_latin, canon, is_dropped
 
-_SHORT = 12  # characters of released text always kept: word boundaries, folding
+_SHORT = 12  # characters of released text kept beyond the longest form (see `_keep`)
 _MARGIN = 16  # slack on window arithmetic (see `_unit_offsets`)
 
 
@@ -96,7 +96,11 @@ class TextRestorer:
         self._left: deque[tuple[str, int]] = deque()  # released text with its length in units
         self._left_units = 0
         self._gate = 0  # no release is possible before this many characters are held
-        self._need = max(self._plan.window + _MARGIN + 8, 96)  # units of left context kept
+        # The kept text starts at an arbitrary place, where the matcher sees a word start that
+        # isn't one. Longer than any form, a false match there ends before the held text.
+        self._keep = self._plan.forms_longest + _SHORT
+        # units of left context kept
+        self._need = max(self._plan.window + _MARGIN + 8, self._keep, 96)
 
     def __repr__(self) -> str:
         return f"TextRestorer(held={len(self._held)})"
@@ -211,7 +215,7 @@ class TextRestorer:
             pos = m.end
         if pos < cut:
             self._push(text[pos:cut], None)
-        self._short = _tail(self._short + text[off:cut], _SHORT)
+        self._short = _tail(self._short + text[off:cut], self._keep)
         while len(self._left) > 1 and self._left_units - self._left[0][1] >= self._need:
             self._left_units -= self._left.popleft()[1]
         if len(self._left) == 1 and self._left[0][1] > 2 * self._need:

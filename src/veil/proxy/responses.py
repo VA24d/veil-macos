@@ -216,22 +216,35 @@ class StreamRestorer:
         self._blocks: dict[int, Any] = {}
         self._ended = False  # message_stop was returned: a dropped connection is a normal end
         self._stopped = False  # an error event was returned (ours), or the API sent one
+        self._closed = False
+        self._failure: str | None = None
 
     def __repr__(self) -> str:
         return f"StreamRestorer(open_blocks={len(self._blocks)})"
+
+    @property
+    def ended(self) -> bool:
+        """The client has the end of the answer: `message_stop`, or an error event."""
+        return self._ended or self._stopped
+
+    @property
+    def failure(self) -> str | None:
+        """Why veil stopped the stream, for the log (value-free). None if it did not."""
+        return self._failure
 
     def feed(self, data: bytes) -> bytes:
         return self._run(lambda: self._parser.feed(data))
 
     def finish(self) -> bytes:
         """The API closed the connection. Nothing is invented and nothing uncertain is released:
-        after `message_stop` this is a normal end, before it the client sees a closed stream."""
+        after `message_stop` this is a normal end, before it `ended` stays False and the caller
+        says so to the client."""
         out = self._run(self._parser.finish)  # a last event whose line end was a lone CR
-        self._stopped = True
+        self._closed = True
         return out
 
     def _run(self, parse) -> bytes:
-        if self._stopped:
+        if self._stopped or self._closed:
             return b""
         out: list[bytes] = []
         try:
@@ -249,6 +262,7 @@ class StreamRestorer:
 
     def _stop(self, message: str) -> bytes:
         self._stopped = True
+        self._failure = message
         self._blocks.clear()
         return error_event(f"{message}; response stopped")
 
@@ -307,6 +321,7 @@ class StreamRestorer:
             if not initial:
                 return event.raw
             released = state.restorer.feed(initial)  # unusual: text in the start event itself
+            state.restored.append(released)
             start = event.with_data(_dump({**body, "content_block": {**block, "text": ""}}))
             return start + self._text_delta(index, released)
         if kind == "tool_use":

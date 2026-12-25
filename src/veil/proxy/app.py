@@ -172,8 +172,15 @@ class _Proxy:
             async for chunk in upstream.aiter_bytes():
                 if restored := restorer.feed(chunk):
                     yield restored
+                if restorer.failure:
+                    break  # the rest of the answer would be dropped: stop paying for it
             if rest := restorer.finish():
                 yield rest
+            if restorer.failure:
+                self._log(f"stream stopped: {restorer.failure}")
+            elif not restorer.ended:
+                self._log("stream ended early")
+                yield _error_event("the API's answer ended early")
         except httpx.HTTPError as exc:
             # A connection that drops after message_stop is a normal end.
             if not restorer.ended:

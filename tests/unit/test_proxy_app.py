@@ -302,6 +302,33 @@ def test_a_dropped_stream_ends_in_an_error_unless_it_was_complete(engine, finish
     assert (b"event: message_stop" in answer) is finished
 
 
+def test_an_answer_that_just_stops_ends_in_an_error(engine):
+    whole = text_stream("Hello Alex Smith and more")
+    data = whole[: whole.index(b"event: message_stop")]
+    headers = {"content-type": "text/event-stream"}
+    rig = Rig(engine, lambda request: httpx.Response(200, headers=headers, content=data))
+    answer = rig.send(body=ask("hi", stream=True)).content
+    assert answer.count(b"event: error") == 1
+    assert "stream ended early" in rig.log
+
+
+def test_a_stream_veil_stops_is_logged_and_not_read_further(engine):
+    read = []
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for data in (b"event: content_block_stop\ndata: {\n\n", text_stream("Alex Smith")):
+                read.append(len(data))
+                yield data
+
+    headers = {"content-type": "text/event-stream"}
+    rig = Rig(engine, lambda request: httpx.Response(200, headers=headers, stream=Endless()))
+    answer = rig.send(body=ask("hi", stream=True)).content
+    assert answer.count(b"event: error") == 1
+    assert len(read) == 1
+    assert "stream stopped: malformed event in the response" in rig.log
+
+
 def test_the_log_has_counts_only(engine):
     rig = Rig(engine, streaming("Hi Alex Smith"))
     rig.send(body=ask("Jane Doe at Springfield", stream=True))

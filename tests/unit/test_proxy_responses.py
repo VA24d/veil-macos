@@ -729,3 +729,50 @@ def test_any_chunking_gives_the_same_result(engine, blocks, data):
     # order: the same blocks in the same order, pings where they were
     assert [b["type"] for b in client_blocks(out)] == [b["type"] for b in blocks]
     assert kinds(out).count("ping") == len(blocks)
+
+
+def test_text_in_the_start_event_is_remembered_whole(engine):
+    history = SpyHistory()
+    stream = (
+        MSG_START
+        + ev(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": "Hello Alex Smith, "},
+            },
+        )
+        + ev(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "all done."},
+            },
+        )
+        + ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+    )
+    StreamRestorer(engine, history, SCOPE, start_chain()).feed(stream)
+    restored = "Hello Jane Doe, all done."
+    original = "Hello Alex Smith, all done."
+    assert history.original_text(SCOPE, start_chain().digest, restored) == original
+
+
+def test_ended_and_failure(engine):
+    def after(*events: bytes) -> StreamRestorer:
+        restorer = StreamRestorer(engine, MemoryHistory(), SCOPE, start_chain())
+        for event in events:
+            restorer.feed(event)
+        return restorer
+
+    stop = ev("message_stop", {"type": "message_stop"})
+    api_error = ev("error", {"type": "error", "error": {"type": "overloaded_error"}})
+    cut = after(MSG_START)
+    cut.finish()  # closing the connection does not make an answer complete
+    assert (cut.ended, cut.failure) == (False, None)
+    assert (after(MSG_START, stop).ended, after(MSG_START, stop).failure) == (True, None)
+    assert (after(MSG_START, api_error).ended, after(MSG_START, api_error).failure) == (True, None)
+    broken = after(MSG_START, b"event: content_block_stop\ndata: {\n\n")
+    assert broken.ended
+    assert broken.failure == "malformed event in the response"
