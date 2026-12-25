@@ -10,6 +10,12 @@ Codes (all errors):
   E015  real/fake lists of different lengths
   E016  a real value without a fake, under a policy that cannot generate one
 
+With `fold` (#37, #79) E012 and E014 also see a fake the way the engine sees it: a name that opts
+in is searched in a "skeleton" of the text, so a fake that holds the name only once look-alike
+letters or accents are folded away ("Jané" for the real "Jane") is a fake the engine reads as that
+real name. Warning W115 (rules of the same kind, emitted here): two real values that are equal
+once one of them is folded.
+
 Excluded from the bijection checks: disabled entries, KEEP/ASK, empty real values, pairs that
 are identical on both sides (nothing to translate), and the year of study (context-guarded
 digits; M1 only matches it next to the degree).
@@ -28,7 +34,8 @@ from veil.persona.report import Finding, Report, Severity, make_report
 from veil.persona.schema import Persona
 from veil.persona.walk import EntityKind, PairRecord, iter_pair_records
 from veil.text.aho import containment_pairs
-from veil.text.normalize import canon
+from veil.text.normalize import canon, nfkc
+from veil.text.skeleton import effective_folds, skeleton
 
 GENERATED = frozenset({Policy.FPE, Policy.SHIFT})
 NOT_TRANSLATED = frozenset({Policy.KEEP, Policy.ASK})
@@ -42,6 +49,7 @@ class FormRow:
     real: str
     fake: str  # "" when the fake will be generated (FPE/SHIFT)
     reversible: bool
+    fold: tuple[str, ...] = ()  # the entity's opt-in folds (names only, #37)
 
     def __repr__(self) -> str:
         return f"FormRow(path={self.path!r})"
@@ -57,6 +65,7 @@ def validate(persona: Persona) -> Report:
     for record in records:
         rows.extend(_rows_of(record, findings, kept))
     findings.extend(validate_forms(rows, kept))
+    findings.extend(_folded_equal(rows, kept))
     findings.extend(cross_field_findings(persona, records))
     if not any(f.severity is Severity.ERROR for f in findings):
         findings.extend(_expanded_findings(persona))
@@ -83,6 +92,7 @@ def validate_forms(rows: Sequence[FormRow], kept: Sequence[FormRow] = ()) -> lis
     findings.extend(_one_to_many(with_fake))
     findings.extend(_equal_across([*rows, *kept], with_fake))
     findings.extend(_containment(rows, with_fake))
+    findings.extend(_folded_containment(rows, with_fake))
     findings.extend(_kept_inside_fakes(kept, with_fake))
     return findings
 
@@ -160,7 +170,7 @@ def _rows_of(
                 Finding(Severity.INFO, "I001", path, f"the fake will be generated ({policy.value})")
             )
             findings.extend(_short_form(record, path, real, ""))
-            rows.append(FormRow(path, real, "", reversible=True))
+            rows.append(FormRow(path, real, "", reversible=True, fold=record.fold))
             continue
         if canon(real) == canon(fake):
             findings.append(
@@ -171,7 +181,9 @@ def _rows_of(
         if record.kind is EntityKind.YEAR:
             continue
         findings.extend(_short_form(record, path, real, fake))
-        rows.append(FormRow(path, real, fake, reversible=policy is not Policy.GENERALIZE))
+        rows.append(
+            FormRow(path, real, fake, reversible=policy is not Policy.GENERALIZE, fold=record.fold)
+        )
     return rows
 
 
@@ -258,6 +270,75 @@ def _containment(all_rows: Sequence[FormRow], rows: Sequence[FormRow]) -> Iterab
                 yield _error(
                     "E014", other.path, f"the real value at {row.path} occurs inside this fake"
                 )
+
+
+def _fold_groups(rows: Sequence[FormRow]) -> dict[frozenset[str], list[FormRow]]:
+    """The rows that opt in to `fold`, grouped by the folds the engine searches them with."""
+    groups: dict[frozenset[str], list[FormRow]] = {}
+    for row in rows:
+        folds = effective_folds(row.real, row.fold)
+        if folds and canon(row.real):
+            groups.setdefault(folds, []).append(row)
+    return groups
+
+
+def _folded_containment(all_rows: Sequence[FormRow], fakes: Sequence[FormRow]) -> Iterable[Finding]:
+    """E012/E014 for `fold`: a fake that holds a real value only once folded.
+
+    The forward engine also searches a name that opts in in the skeleton of the text (same
+    folding, same whole-word rule), so such a fake is seen as the real name when the output is
+    sanitized again, and then restored to the wrong person. What a plain comparison already
+    reports (E012-E014) is not repeated.
+    """
+    for folds, reals in _fold_groups(all_rows).items():
+        needles = [r.real for r in reals]
+        views = [skeleton(nfkc(f.fake), folds) for f in fakes]
+        changed = [j for j, f in enumerate(fakes) if views[j] != nfkc(f.fake)]
+        if not changed:
+            continue
+        strict = containment_pairs(needles, [fakes[j].fake for j in changed])
+        folded = containment_pairs(needles, [views[j] for j in changed])
+        for i, row in enumerate(reals):
+            for k in folded.get(i, ()):
+                if k in strict.get(i, ()):
+                    continue
+                fake, view = fakes[changed[k]], views[changed[k]]
+                if canon(view) == canon(row.real):
+                    yield _error(
+                        "E012",
+                        fake.path,
+                        f"the fake equals the real value at {row.path} once `fold` is applied",
+                    )
+                else:
+                    yield _error(
+                        "E014",
+                        fake.path,
+                        f"the real value at {row.path} occurs inside this fake once `fold` is "
+                        "applied",
+                    )
+
+
+def _folded_equal(rows: Sequence[FormRow], kept: Sequence[FormRow]) -> Iterable[Finding]:
+    """W115: a real value that opts in to `fold` becomes another real value once folded.
+
+    The engine prefers the exact spelling, so the other value still wins its own text; but the
+    spellings in between ("Jané" for the real "Jáne") go to the folded one, which is rarely meant.
+    A value you keep unchanged counts too: the folded name would translate it.
+    """
+    others = [r for r in (*rows, *kept) if canon(r.real)]
+    for folds, reals in _fold_groups(rows).items():
+        folded_to: dict[str, list[FormRow]] = {}
+        for other in others:
+            folded_to.setdefault(canon(skeleton(nfkc(other.real), folds)), []).append(other)
+        for row in reals:
+            for other in folded_to.get(canon(row.real), ()):
+                if canon(other.real) != canon(row.real):
+                    yield Finding(
+                        Severity.WARNING,
+                        "W115",
+                        row.path,
+                        f"with `fold` applied, the real value at {other.path} equals this one",
+                    )
 
 
 def _kept_inside_fakes(kept: Sequence[FormRow], fakes: Sequence[FormRow]) -> Iterable[Finding]:

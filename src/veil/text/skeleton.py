@@ -40,6 +40,15 @@ def skeleton(text: str, folds: Collection[str]) -> str:
     return text
 
 
+def effective_folds(form: str, folds: Collection[str]) -> frozenset[str]:
+    """The folds the engine really searches a persona form with: an accented form keeps its
+    accents strict, so `accents` is dropped for it (the matcher and `veil persona check`)."""
+    chosen = frozenset(folds)
+    if ACCENT_FOLD in chosen and has_accent(form):
+        chosen -= {ACCENT_FOLD}
+    return chosen
+
+
 def has_accent(form: str) -> bool:
     """Whether a persona form carries an accent on a Latin letter (it then matches strictly)."""
     latin_base = False

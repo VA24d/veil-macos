@@ -31,7 +31,7 @@ from veil.engine.residue import NAME_KINDS, Residue
 from veil.text.aho import Hit, PatternIndex
 from veil.text.containment import PreparedText
 from veil.text.normalize import hyphen_breaks, join_breaks
-from veil.text.skeleton import ACCENT_FOLD, has_accent, skeleton
+from veil.text.skeleton import effective_folds, skeleton
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,9 +123,7 @@ class Matcher:
         self._protected = PatternIndex(sorted(skip))
         groups: dict[frozenset[str], list[int]] = {}
         for i, form in enumerate(forms if fold else ()):
-            folds = frozenset(form.entity.fold)
-            if folds and has_accent(form.variant.real):
-                folds -= {ACCENT_FOLD}  # an accented persona form keeps its accents strict
+            folds = effective_folds(form.variant.real, form.entity.fold)
             if folds:
                 groups.setdefault(folds, []).append(i)
         self._folded = [

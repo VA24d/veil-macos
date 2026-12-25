@@ -97,6 +97,22 @@ The persona is a YAML file that pairs each **real** detail with the **fake** one
    - Known limit: a look-alike letter that also carries a combining accent (Cyrillic `а` followed by
      U+0301) has no precomposed form, so the name is not matched.
 
+   What `fold` does not cover:
+
+   - The table of look-alikes has the capital Cyrillic К, М, Т, Н and В, but not the lowercase
+     к, м, т, н and в. One of those in a word stops `confusables` for the whole word: with the
+     name `Tomas`, a Cyrillic о or а in it still matches, but add a Cyrillic м (U+043C) and the
+     word is left alone.
+   - Usernames made from a name do not fold. The name and its joins (`Jane Doe`, `janedoe`,
+     `jane.doe`, `Doe, Jane`) do, but the short forms veil derives from it (`jdoe`, `j.doe`,
+     `janed`) match exactly, and so does a username or email you list in its own field
+     (`handles`, `infra.cluster_usernames`, `emails`), which takes no `fold`. `jdoé` is not `jdoe`.
+   - `accents` does nothing for a real name that has an accent itself. For `Jáne` only the exact
+     spelling `Jáne` matches, not `Jane` or `Jané`. `confusables` still applies to it.
+   - A fake must not hold a real name once folded either: `veil persona check` reports it
+     (E012/E014), because the folded fake would be read as that name when the text is sanitized
+     again. It also warns (W115) when two real names become equal after folding.
+
    `fold` is off by default and is accepted on your own names, `people`, `work.manager` and
    `education.advisor`. It works from real to fake only. The reply restores your name as your
    persona spells it, so the look-alike or accent in the original text is lost.

@@ -116,6 +116,7 @@ def validate_expanded(expanded: Sequence[ExpandedEntity]) -> list[Finding]:
             real=variant.real,
             fake=variant.fake,
             reversible=item.entity.reversible,
+            fold=item.entity.fold,
         )
         for item in expanded
         if item.entity.kind is not EntityKind.YEAR

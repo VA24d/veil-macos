@@ -8,6 +8,12 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Fixed
 
+- `veil persona check` now takes `fold` into account (#79). A fake that holds a real name only
+  once look-alikes or accents are folded away (`Jane` with `fold: [accents]`, and a fake
+  `Jané Holt`) is reported as E014 (E012 when the whole fake folds onto it), because the engine
+  would read that fake as the real name when the output is sanitized again and restore the wrong
+  person. The same check runs over the generated name joins. The engine refuses to start on such
+  a persona, like any other bijection error. Personas without `fold` are checked as before.
 - The original is now also removed from KDE Klipper's history after a Deny (ask-before-send)
   and after an error that clears the clipboard, not only after a successful sanitize (#39).
   The history is rebuilt the same way, ending on a veil placeholder and a clear, so Klipper's
@@ -25,6 +31,9 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil persona check` warning W115: two real names that become equal once one of them is
+  folded (`Jane` with accents folded, and someone called `Jáne`) (#79). GETTING-STARTED now
+  lists what `fold` does not cover.
 - Opt-in matching of look-alike letters and accents in names (#37): `fold: [confusables, accents]`
   on a name field. Off by default. The reply restores the plain name, not the spoofed spelling.
 - Names split by a hyphenated line break (`Jane Do-` / `e`) are now matched (#35). The break is

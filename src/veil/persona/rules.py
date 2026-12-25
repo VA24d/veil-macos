@@ -21,6 +21,7 @@ Warnings:
   W111  unknown people[].relation
   W112  a value made only of invisible characters is ignored (emitted in validate.py)
   W113  a value kept unchanged occurs inside a fake (emitted in validate.py)
+  W115  two real values are equal once one of them is folded (`fold`, emitted in validate.py)
 Notes (validate.py): I001 fake will be generated, I002 real == fake (treated as KEEP).
 
 Every message is a fixed template plus field paths (and, for E018, the required year delta).
