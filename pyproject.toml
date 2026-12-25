@@ -17,6 +17,9 @@ dependencies = [
     # and NSPasteboard through ctypes (no extra packages).
     "secretstorage>=3.3; sys_platform == 'linux'",
     "jeepney>=0.8,<1; sys_platform == 'linux'",
+    "starlette>=0.50",
+    "uvicorn>=0.38",
+    "httpx>=0.28,<1",
 ]
 
 [project.scripts]
