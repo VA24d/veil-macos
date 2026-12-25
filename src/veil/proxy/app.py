@@ -1,0 +1,317 @@
+"""The proxy over HTTP: who may talk to it, which routes exist, forwarding (#22, design in #70).
+
+- Only this machine: `veil proxy` binds 127.0.0.1, the `Host` header must name that address (a web
+  page that resolves its own name to 127.0.0.1 is refused), and every request needs the local token.
+- `/v1/messages` and `/v1/messages/count_tokens` are translated. A GET or HEAD without a body passes
+  if its URL holds no real detail. Anything else is refused: forwarding a route the proxy doesn't
+  understand would send untranslated content.
+- Every failure is an API-style error and nothing is sent. Nothing here switches translation off.
+- Refusals use status 400: Claude Code retries 5xx answers, and a retry can't help.
+- The log has routes, statuses and counts. Never a value, a header or a query.
+"""
+
+import hashlib
+import hmac
+import json
+from collections.abc import AsyncIterator, Callable
+from urllib.parse import unquote_plus
+
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from veil.engine.matcher import Engine
+from veil.errors import VeilError
+from veil.proxy.contracts import Chain, History, Json, Refused
+from veil.proxy.requests import translate_request
+from veil.proxy.responses import StreamRestorer, restore_message
+
+UPSTREAM = "https://api.anthropic.com"
+TOKEN_HEADER = "x-veil-token"  # noqa: S105 - a header name
+HEALTH = "/_veil/health"
+MESSAGES = "/v1/messages"
+COUNT_TOKENS = "/v1/messages/count_tokens"
+MAX_BODY_BYTES = 64 * 1024 * 1024  # the API's own limit is 32 MB
+TIMEOUT = httpx.Timeout(600.0, connect=15.0)  # a non-streaming answer can take minutes
+
+_HOP_BY_HOP = frozenset(
+    [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ]
+)
+_NOT_FORWARDED = _HOP_BY_HOP | {"host", "content-length", "accept-encoding", "cookie", "expect"}
+_NOT_RETURNED = _HOP_BY_HOP | {"content-length", "content-encoding"}
+# Credentials and random ids: they say nothing about the persona, and a short form could occur in
+# one by chance. Every other header value is checked.
+_OPAQUE_HEADERS = frozenset(
+    [
+        "authorization",
+        "x-api-key",
+        "x-claude-code-session-id",
+        "x-claude-code-agent-id",
+        "x-client-request-id",
+    ]
+)
+
+Log = Callable[[str], None]
+
+
+def create_app(
+    engine: Engine,
+    history: History,
+    *,
+    token: str,
+    port: int,
+    client: httpx.AsyncClient,
+    log: Log = lambda line: None,
+) -> Starlette:
+    """`client` has the upstream as its base URL; the caller closes it."""
+    proxy = _Proxy(engine, history, token, port, client, log)
+    methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    return Starlette(routes=[Route("/{path:path}", proxy.handle, methods=methods)])
+
+
+class _Proxy:
+    def __init__(
+        self,
+        engine: Engine,
+        history: History,
+        token: str,
+        port: int,
+        client: httpx.AsyncClient,
+        log: Log,
+    ) -> None:
+        self._engine = engine
+        self._history = history
+        self._token = token.encode()
+        self._hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        self._client = client
+        self._log = log
+
+    async def handle(self, request: Request) -> Response:
+        path = request.url.path
+        if request.headers.get("host", "") not in self._hosts:
+            return _error(403, "permission_error", "this address is not the local proxy")
+        if path == HEALTH:
+            return JSONResponse({"veil": "ok"})
+        given = request.headers.get(TOKEN_HEADER, "").encode("utf-8", "replace")
+        if not hmac.compare_digest(given, self._token):
+            return _error(
+                403, "permission_error", 'missing or wrong token; run: eval "$(veil env)"'
+            )
+        route = path if path in (MESSAGES, COUNT_TOKENS) else "other"
+        try:
+            if request.method == "POST" and route != "other":
+                return await self._messages(request, path)
+            return await self._pass(request)
+        except VeilError as error:
+            self._log(f"{route} refused: {error.safe_message}")
+            return _error(400, "invalid_request_error", error.safe_message)
+        except httpx.HTTPError as exc:
+            self._log(f"{route} upstream unreachable ({type(exc).__name__})")
+            return _error(502, "api_error", "the API can't be reached")
+        except ClientDisconnect:
+            return Response(status_code=499)
+        except Exception as exc:  # noqa: BLE001 - fail closed; the text could hold a value
+            self._log(f"{route} internal error ({type(exc).__name__})")
+            return _error(400, "invalid_request_error", f"internal error ({type(exc).__name__})")
+
+    # ── translated routes ─────────────────────────────────────────────────────
+
+    async def _messages(self, request: Request, path: str) -> Response:
+        body = _parse(await _read_body(request), request.headers.get("content-encoding"))
+        self._check_url(request)
+        headers = self._request_headers(request)
+        scope = scope_of(request.headers.get("x-claude-code-session-id"), body)
+        out = translate_request(body, self._engine, self._history, scope)
+        payload = _dump(out.body)
+        self._history.commit()  # before anything is sent: a lost record would change the history
+        upstream = await self._client.send(
+            self._client.build_request(
+                "POST", _target(request), content=payload, headers=headers, timeout=TIMEOUT
+            ),
+            stream=True,
+        )
+        self._log(
+            f"{path} {upstream.status_code} translated={out.translated} "
+            f"generalized={out.generalized} already_fake={out.ambiguous} "
+            f"files={out.passed_binary}"
+        )
+        kind = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
+        returned = _response_headers(upstream)
+        if upstream.status_code != 200 or path == COUNT_TOKENS:
+            return StreamingResponse(_raw(upstream), upstream.status_code, returned)
+        if kind == "text/event-stream":
+            restorer = StreamRestorer(self._engine, self._history, scope, out.chain)
+            return StreamingResponse(self._restored(upstream, restorer), 200, returned)
+        try:
+            answer = json.loads(await upstream.aread())
+        except ValueError:
+            raise Refused("the API's answer is not valid JSON") from None
+        finally:
+            await upstream.aclose()
+        message = restore_message(answer, self._engine, self._history, scope, out.chain)
+        return Response(_dump(message), 200, returned)
+
+    async def _restored(
+        self, upstream: httpx.Response, restorer: StreamRestorer
+    ) -> AsyncIterator[bytes]:
+        """The restored stream. A failure becomes one SSE error event: the headers are already
+        out, and a stream that just stops could be taken for a finished answer."""
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if restored := restorer.feed(chunk):
+                    yield restored
+            if rest := restorer.finish():
+                yield rest
+        except httpx.HTTPError as exc:
+            # A connection that drops after message_stop is a normal end.
+            if not restorer.ended:
+                self._log(f"stream interrupted ({type(exc).__name__})")
+                yield _error_event("the connection to the API was lost")
+        except VeilError as error:
+            self._log(f"stream stopped: {error.safe_message}")
+            yield _error_event(error.safe_message)
+        except Exception as exc:  # noqa: BLE001 - fail closed; the text could hold a value
+            self._log(f"stream stopped: internal error ({type(exc).__name__})")
+            yield _error_event(f"internal error ({type(exc).__name__})")
+        finally:
+            await upstream.aclose()
+
+    # ── everything else ───────────────────────────────────────────────────────
+
+    async def _pass(self, request: Request) -> Response:
+        if request.method not in ("GET", "HEAD") or await _read_body(request):
+            raise Refused("this route is not supported by veil")
+        self._check_url(request)
+        upstream = await self._client.send(
+            self._client.build_request(
+                request.method,
+                _target(request),
+                headers=self._request_headers(request),
+                timeout=TIMEOUT,
+            ),
+            stream=True,
+        )
+        self._log(f"{request.method} passed {upstream.status_code}")
+        return StreamingResponse(_raw(upstream), upstream.status_code, _response_headers(upstream))
+
+    # ── checks ────────────────────────────────────────────────────────────────
+
+    def _is_clean(self, text: str) -> bool:
+        return self._engine.forward(text) == text and not self._engine.sensitive(text)
+
+    def _check_url(self, request: Request) -> None:
+        raw = request.scope.get("raw_path", b"").decode("latin-1") + "?" + request.url.query
+        if not self._is_clean(raw) or not self._is_clean(unquote_plus(raw)):
+            raise Refused("untranslated detail in the URL")
+
+    def _request_headers(self, request: Request) -> list[tuple[str, str]]:
+        dropped = _NOT_FORWARDED | {
+            name.strip().lower() for name in request.headers.get("connection", "").split(",")
+        }
+        headers = []
+        for name, value in request.headers.items():
+            if name in dropped or name.startswith("x-veil-"):
+                continue
+            if name not in _OPAQUE_HEADERS and not self._is_clean(value):
+                raise Refused(f"untranslated detail in the header {name}")
+            headers.append((name, value))
+        # The answer has to be readable to be restored.
+        return [*headers, ("accept-encoding", "identity")]
+
+
+def scope_of(session: str | None, body: Json) -> str:
+    """The conversation a request belongs to: Claude Code's session id, from the header or from
+    `metadata.user_id`. A client that sends none is told apart by its first message."""
+    if session:
+        return f"session:{session}"
+    metadata = body.get("metadata") if isinstance(body, dict) else None
+    user = metadata.get("user_id") if isinstance(metadata, dict) else None
+    if isinstance(user, str):
+        try:
+            session = json.loads(user).get("session_id")
+        except (ValueError, AttributeError):
+            session = None
+        if isinstance(session, str) and session:
+            return f"session:{session}"
+    messages = body.get("messages") if isinstance(body, dict) else None
+    chain = Chain()
+    if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+        chain.add_message(messages[0])
+    return f"first:{hashlib.sha256(chain.digest).hexdigest()}"
+
+
+async def _read_body(request: Request) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            raise Refused(f"the request is larger than {MAX_BODY_BYTES} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse(data: bytes, encoding: str | None) -> Json:
+    if encoding and encoding.strip().lower() != "identity":
+        raise Refused("compressed requests are not supported")
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        raise Refused("the request is not valid JSON") from None
+    if not isinstance(body, dict):
+        raise Refused("the request is not a JSON object")
+    return body
+
+
+def _dump(value: Json) -> bytes:
+    """ASCII JSON: the same value gives the same bytes, and a lone surrogate can't break it."""
+    try:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
+    except (ValueError, RecursionError):
+        raise Refused("the request can't be written as JSON") from None
+
+
+def _target(request: Request) -> str:
+    raw = request.scope.get("raw_path") or request.url.path.encode()
+    query = request.url.query
+    path = raw.decode("latin-1").partition("?")[0]
+    return f"{path}?{query}" if query else path
+
+
+def _response_headers(upstream: httpx.Response) -> dict[str, str]:
+    return {k: v for k, v in upstream.headers.items() if k.lower() not in _NOT_RETURNED}
+
+
+async def _raw(upstream: httpx.Response) -> AsyncIterator[bytes]:
+    """Upstream's body as it is: Claude Code matches on the wording of errors."""
+    try:
+        async for chunk in upstream.aiter_bytes():
+            yield chunk
+    finally:
+        await upstream.aclose()
+
+
+def _error_body(kind: str, message: str) -> dict:
+    message = f"veil: {message.removeprefix('veil: ')}"
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
+def _error(status: int, kind: str, message: str) -> JSONResponse:
+    return JSONResponse(_error_body(kind, message), status_code=status)
+
+
+def _error_event(message: str) -> bytes:
+    data = json.dumps(_error_body("api_error", message))
+    return f"event: error\ndata: {data}\n\n".encode()

@@ -91,6 +91,13 @@ def build_parser() -> argparse.ArgumentParser:
             )
 
     mac = sys.platform == "darwin"
+    for name, help_text in (
+        ("proxy", "run the local proxy that hides your details from Claude Code"),
+        ("env", 'print the settings that point Claude Code at it: eval "$(veil env)"'),
+    ):
+        proxy_cmd = commands.add_parser(name, help=help_text)
+        proxy_cmd.add_argument("--port", type=_port, default=8787, help="local port (default 8787)")
+
     clip = commands.add_parser("clip", help="sanitize or restore the clipboard (plain text only)")
     clip_commands = clip.add_subparsers(dest="clip_command", metavar="SUBCOMMAND")
     for name, help_text in (
@@ -396,6 +403,8 @@ def run(argv: Sequence[str] | None) -> int:
     args = parser.parse_args(argv)
     if args.command in ("translate", "reverse", "audit"):
         return _text_command(args)
+    if args.command in ("proxy", "env"):
+        return _proxy_command(args)
     if args.command == "install-shortcuts":
         return _shortcuts_command(args)
     if args.command == "menubar":
@@ -594,6 +603,22 @@ def _text_command(args: argparse.Namespace) -> int:
         return textcmd.audit(load, args.file, fmt=args.format)
     command = {"translate": textcmd.translate, "reverse": textcmd.reverse}
     return command[args.command](load, args.file)
+
+
+def _port(text: str) -> int:
+    port = int(text)
+    if not 1024 <= port <= 65535:
+        raise ValueError
+    return port
+
+
+def _proxy_command(args: argparse.Namespace) -> int:
+    from veil.proxy import command
+
+    config = paths.config_dir()
+    if args.command == "env":
+        return command.env(config, port=args.port)
+    return command.serve(config, paths.data_dir(), port=args.port, ask_passphrase=_ask_passphrase)
 
 
 def _duration(text: str):
