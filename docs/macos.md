@@ -61,6 +61,10 @@ An app can provide its clipboard data lazily: macOS asks the app for it when som
 and the calls (`stringForType:`, `dataForType:`) have no timeout. veil reads on a separate
 thread and waits 2 s.
 
+If another app copies while veil waits, veil reads that newer copy instead of clearing it. It
+tries at most 3 reads in a row, about 6 s at the longest, and clears a copy it still could not
+read.
+
 After a timeout veil replaces the clipboard with a placeholder, clears it and sends a
 notification, in the watcher and in every hotkey run. This includes the restore key: veil
 could not see whether the clipboard held fake or real text, so copy the text again. If neither
@@ -68,9 +72,12 @@ step works, the notification says the clipboard was NOT cleared: do not paste.
 
 The stuck thread stays until the source app answers or veil exits. The next copy gets a new
 thread, so copies from other apps are sanitized as usual. The watcher keeps at most 3 stuck
-threads. With 3 stuck, it clears every new copy at once, with the same notification, until one
-of those apps answers or quits. A hotkey run is a new process and reads normally, but while veil is ON
-with 3 threads stuck, the watcher clears its result too (#78).
+threads. With 3 stuck, it clears every new copy that holds text, an image or rich text at
+once, with the same notification, until one of those apps answers or quits. Copies veil leaves
+alone anyway are not cleared: copies marked as passwords, copied files and other non-text
+content. A hotkey run is a new process with no stuck threads, so it reads normally. Its result
+carries the same password mark that keeps clipboard managers from storing it, so the watcher,
+even with 3 stuck, leaves it alone.
 
 ## Clipboard history
 

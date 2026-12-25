@@ -17,6 +17,11 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
   Reads are given 2 s; after that veil clears the clipboard and notifies, the restore key
   included (the notification says if it could not clear it). Copies from other apps are still
   read, until 3 reads are stuck at once.
+- macOS: a copy made while veil waits on a hung owner is now read instead of cleared unread
+  (at most 3 reads, about 6 s at the longest; a copy still unread after that is cleared). At the
+  cap of 3 stuck reads, password-marked copies, copied files and veil's own write (a hotkey
+  run's result) are no longer cleared: the types are checked first and ask no app for data.
+  `docs/macos.md` now says so (#78).
 
 ### Added
 

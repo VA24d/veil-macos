@@ -335,6 +335,9 @@ class TestReadTimeout:
             count = 1
             pooled: ClassVar[list[threading.Thread]] = []
             readers: ClassVar[list[threading.Thread]] = []
+            # One callable per hung read, run by the reader just before it blocks: another
+            # app copying while the owner hangs.
+            on_hang: ClassVar[list] = []
 
         @contextlib.contextmanager
         def pool():
@@ -347,6 +350,8 @@ class TestReadTimeout:
             if selector == "stringForType:" and args[0] == "public.utf8-plain-text":
                 Owner.readers.append(threading.current_thread())
                 if Owner.hung:
+                    if Owner.on_hang:
+                        Owner.on_hang.pop(0)()
                     Owner.release.wait()
                 return 1
             if selector == "lengthOfBytesUsingEncoding:":
@@ -421,6 +426,139 @@ class TestReadTimeout:
         for thread, _ in pb._stuck:
             thread.join(5)
         assert board.read().text == "synthetic"
+
+    def test_a_copy_made_while_the_owner_hangs_is_read_not_cleared(self, owner):
+        def another_app_copies():
+            owner.count += 1
+            owner.hung = False
+
+        owner.on_hang[:] = [another_app_copies]
+        assert pb.PasteboardClipboard().read().text == "synthetic"
+        assert len(owner.readers) == 2
+        assert owner.written == []  # nothing was scrubbed
+
+    def test_an_unchanged_count_after_the_timeout_raises_without_a_second_read(self, owner):
+        with pytest.raises(ClipboardTimeoutError, match="did not answer"):
+            pb.PasteboardClipboard().read()
+        assert len(owner.readers) == 1
+
+    def test_the_error_is_for_the_copy_that_timed_out(self, owner):
+        owner.on_hang[:] = [lambda: setattr(owner, "count", owner.count + 1)]
+        with pytest.raises(ClipboardTimeoutError, match="did not answer"):
+            pb.PasteboardClipboard().read()
+        # The second copy hung as well, with no newer copy behind it: no third read.
+        assert len(owner.readers) == 2
+        assert [count for _, count in pb._stuck] == [1, 2]
+
+    def test_a_series_of_hanging_copies_is_read_a_bounded_number_of_times(self, owner, monkeypatch):
+        monkeypatch.setattr(pb, "MAX_READ_ATTEMPTS", 2)  # below the cap of stuck readers
+        owner.on_hang[:] = [lambda: setattr(owner, "count", owner.count + 1)] * 5
+        with pytest.raises(ClipboardTimeoutError, match="did not answer"):
+            pb.PasteboardClipboard().read()
+        assert len(owner.readers) == 2  # waited 2 * READ_TIMEOUT_SECONDS, not for every copy
+
+    @pytest.mark.parametrize(
+        "types",
+        [
+            pytest.param(["public.utf8-plain-text", CONCEALED], id="password"),
+            pytest.param([CONCEALED, "public.png"], id="concealed-image"),
+            pytest.param(["public.file-url"], id="copied-file"),
+            pytest.param(
+                [TRANSIENT, AUTO_GENERATED, CONCEALED, SOURCE, "public.utf8-plain-text"],
+                id="veils-own-write",
+            ),
+            pytest.param([TRANSIENT], id="markers-only"),
+        ],
+    )
+    def test_at_the_cap_what_veil_leaves_alone_is_not_cleared(self, owner, types):
+        board = pb.PasteboardClipboard()
+        for _ in range(pb.MAX_STUCK_READERS):
+            owner.count += 1
+            with pytest.raises(ClipboardError, match="did not answer"):
+                board.read()
+        owner.hung = False
+        owner.count += 1
+        owner.types[:] = types
+        content = board.read()  # decided from the types: no thread, no app asked
+        assert content.text is None
+        assert len(owner.readers) == pb.MAX_STUCK_READERS
+        assert commands._skip(content, Selection.CLIPBOARD, commands.Action.SANITIZE) is not None
+
+    def test_below_the_cap_a_concealed_copy_is_read_as_usual(self, owner):
+        board = pb.PasteboardClipboard()
+        with pytest.raises(ClipboardError, match="did not answer"):
+            board.read()
+        owner.hung = False
+        owner.count += 1
+        owner.types[:] = ["public.utf8-plain-text", CONCEALED]
+        # Not refused, so the normal read decides (it recognises veil's own write by its source
+        # marker, and the watcher then consumes it).
+        content = board.read()
+        assert content.secret
+        assert content.text == "synthetic"
+        assert len(owner.readers) == 2
+
+    def test_at_the_cap_text_is_still_refused(self, owner):
+        board = pb.PasteboardClipboard()
+        for _ in range(pb.MAX_STUCK_READERS):
+            owner.count += 1
+            with pytest.raises(ClipboardError, match="did not answer"):
+                board.read()
+        owner.count += 1
+        owner.types[:] = ["public.utf8-plain-text", "public.html"]
+        with pytest.raises(ClipboardTimeoutError, match="still holding"):
+            board.read()
+
+    def test_the_result_of_a_hotkey_run_is_not_cleared_by_a_capped_watcher(
+        self, owner, monkeypatch
+    ):
+        sent = []
+        board = pb.PasteboardClipboard()
+        monkeypatch.setattr("veil.clip.io.detect", lambda: board)
+        monkeypatch.setattr("veil.clip.notify.detect", lambda: SimpleNamespace(notify=sent.append))
+        for _ in range(pb.MAX_STUCK_READERS):
+            owner.count += 1
+            with pytest.raises(ClipboardError, match="did not answer"):
+                board.read()
+        # Another process (the hotkey run) wrote veil's output.
+        owner.count += 1
+        owner.types[:] = [TRANSIENT, AUTO_GENERATED, CONCEALED, SOURCE, "public.utf8-plain-text"]
+        assert cli.sanitize_auto() == ExitCode.OK
+        assert owner.written == []
+        assert sent == []
+
+    @pytest.mark.parametrize("stuck", [1, pb.MAX_STUCK_READERS])
+    def test_an_empty_pasteboard_reads_as_empty_without_a_thread(self, owner, monkeypatch, stuck):
+        board = pb.PasteboardClipboard()
+        for _ in range(stuck):
+            owner.count += 1
+            with pytest.raises(ClipboardError, match="did not answer"):
+                board.read()
+        started = []
+        monkeypatch.setattr(pb, "_cocoa_multithreaded", lambda: started.append(1))
+        owner.types.clear()
+        owner.count += 1  # the scrub after the timeout
+        assert board.read().kind is Kind.EMPTY
+        assert started == []  # a reader would have been started first
+        assert len(owner.readers) == stuck
+
+    def test_the_reader_thread_is_a_daemon(self, owner, monkeypatch):
+        owner.hung = False
+        made = []
+
+        class Spy(threading.Thread):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+
+        monkeypatch.setattr(
+            pb,
+            "threading",
+            SimpleNamespace(Thread=Spy, Lock=threading.Lock, Event=threading.Event),
+        )
+        pb.PasteboardClipboard().read()
+        (reader,) = made
+        assert reader.daemon is True  # a read that never returns must not keep veil alive
 
     def test_a_result_after_the_timeout_is_dropped(self, monkeypatch):
         release = threading.Event()

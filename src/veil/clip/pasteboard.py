@@ -15,10 +15,19 @@ never clipboard text.
 `stringForType:` and `dataForType:` ask the owning app for data it provides lazily, and have no
 timeout. Every read therefore runs on a worker thread that is given READ_TIMEOUT_SECONDS. A hung
 thread is abandoned and the read raises ClipboardTimeoutError, on which every caller fails closed,
-the restore key included. A later copy
-(a new change count) gets a new thread, up to MAX_STUCK_READERS stuck at once. At that cap, or
-for the change count a thread is already stuck on, the read raises at once. While any thread is
-stuck an empty pasteboard reads as empty without one (listing the types asks no app).
+the restore key included. If the change count moved while the thread was stuck, another app
+copied meanwhile: that copy is read instead of being cleared unread, at most MAX_READ_ATTEMPTS
+reads in all (worst case MAX_READ_ATTEMPTS * READ_TIMEOUT_SECONDS of waiting). The count is
+checked once more just before the error is raised, so the caller clears the state that timed
+out. If the newest copy is still unread after the last attempt, the error is raised anyway:
+real text is never left on the pasteboard unread.
+
+A later copy (a new change count) gets a new thread, up to MAX_STUCK_READERS stuck at once. At
+that cap, or for the change count a thread is already stuck on, a read that needs data raises at
+once. While any thread is stuck an empty pasteboard reads as empty without one. At the cap
+the types alone also settle what veil leaves alone anyway: a concealed (password) copy, which
+includes veil's own write (it carries the concealed marker), and content that is not text, such
+as copied files. Listing the types asks no app for data.
 
 Calls that ask no app for data run without a bound: `changeCount` and `types` (also on the main
 thread while a reader is stuck), and the scrub, which sends only `clearContents` and
@@ -64,6 +73,7 @@ MAX_IMAGE_PIXELS = 100_000_000
 MAX_IMAGE_SIDE = 32768
 READ_TIMEOUT_SECONDS = 2.0
 MAX_STUCK_READERS = 3
+MAX_READ_ATTEMPTS = 3  # a read that times out is repeated while newer copies keep arriving
 
 CONCEALED = "org.nspasteboard.ConcealedType"
 TRANSIENT = "org.nspasteboard.TransientType"
@@ -350,6 +360,22 @@ def _reader_stuck() -> bool:
     return bool(_stuck)
 
 
+def _refuses(count: int) -> bool:
+    """Whether a read of change count `count` would be refused: the cap of stuck readers is
+    reached, or a reader is already stuck on this very count."""
+    return _reader_stuck() and (
+        len(_stuck) >= MAX_STUCK_READERS or any(stuck_on == count for _, stuck_on in _stuck)
+    )
+
+
+class _ReadTimeout(ClipboardTimeoutError):
+    """The wait ended without an answer. `count` is the change count the reader is stuck on."""
+
+    def __init__(self, message: str, count: int) -> None:
+        super().__init__(message)
+        self.count = count
+
+
 @functools.cache
 def _cocoa_multithreaded() -> None:
     """Apple asks for one NSThread to be started before Cocoa is used from a plain pthread."""
@@ -367,11 +393,11 @@ def _bounded[T](fetch: Callable[[], T], seen: list[int]) -> T:
 
     `fetch` must return Python objects only: an autoreleased object dies with the pool.
     `seen` holds the pasteboard's change count; `fetch` updates it right before it asks for
-    data, so a timeout is recorded against the content the thread is stuck on. A result that
-    arrives after the timeout is dropped."""
-    if _reader_stuck() and (
-        len(_stuck) >= MAX_STUCK_READERS or any(count == seen[0] for _, count in _stuck)
-    ):
+    data, so a timeout is recorded against the content the thread is stuck on (the error
+    carries that count). A result that arrives after the timeout is dropped, so a stuck
+    reader's data is never taken for a newer count: every call has its own `done` and
+    `abandoned`."""
+    if _refuses(seen[0]):
         raise ClipboardTimeoutError(_STILL_STUCK)
     lock = threading.Lock()
     finished = threading.Event()
@@ -399,8 +425,9 @@ def _bounded[T](fetch: Callable[[], T], seen: list[int]) -> T:
     if not answered:
         with lock:
             abandoned = True
-        _stuck.append((worker, seen[0]))
-        raise ClipboardTimeoutError(_NO_ANSWER)
+        stuck_on = seen[0]
+        _stuck.append((worker, stuck_on))
+        raise _ReadTimeout(_NO_ANSWER, stuck_on)
     ok, value = done[0]
     if not ok:
         raise value
@@ -543,12 +570,26 @@ class PasteboardClipboard:
     def read(self, selection: Selection = Selection.CLIPBOARD) -> ClipContent:
         if selection is Selection.PRIMARY:
             return ClipContent(Kind.EMPTY)  # macOS has no primary selection
+        attempt = 1
+        while True:
+            try:
+                return self._read_once()
+            except _ReadTimeout as timeout:
+                # The caller clears the pasteboard on this error, so only the state that timed
+                # out may be cleared. If the count moved while waiting, another app copied:
+                # read that copy instead. The count is checked right here, just before the
+                # error leaves; the repeats are bounded so hanging copies cannot keep the
+                # caller waiting. A copy still unread after the last attempt is cleared with
+                # the rest (fail closed).
+                if attempt >= MAX_READ_ATTEMPTS or change_count() == timeout.count:
+                    raise
+                attempt += 1
+
+    def _read_once(self) -> ClipContent:
         if _reader_stuck():
-            # The scrub after a timeout moves the change counter. Reading its empty result
-            # must succeed even at the cap, or the watcher would scrub again on every poll.
-            with _pool():
-                if not _types(_pasteboard()):
-                    return ClipContent(Kind.EMPTY)
+            decided = self._decide_without_data()
+            if decided is not None:
+                return decided
         seen = [change_count()]
         fetched = _bounded(functools.partial(self._fetch, seen), seen)
         # Conversion needs no pasteboard, so a large image doesn't count against the timeout.
@@ -556,6 +597,32 @@ class PasteboardClipboard:
             return fetched
         with _pool():
             return fetched()
+
+    def _decide_without_data(self) -> ClipContent | None:
+        """While a reader is stuck: what the types alone settle, asking no app for data.
+
+        An empty pasteboard reads as empty. The scrub after a timeout moves the change
+        counter; reading its empty result must succeed even at the cap, or the watcher would
+        scrub again on every poll. Where a read would be refused (see `_refuses`), a concealed
+        copy and content that is not text also read at once: veil leaves both alone, and
+        clearing them would lose a password or a file for nothing. veil's own write carries
+        the concealed marker too (checking its source marker would ask for data), so it is
+        left alone here and not cleared: the hotkey run's result, or a placeholder. The
+        count is read before the types: content that changes in between is looked at again
+        by the next poll."""
+        with _pool():
+            board = _pasteboard()
+            count = _change_count(board)
+            utis = _types(board)
+        if not utis:
+            return ClipContent(Kind.EMPTY)
+        if not _refuses(count):
+            return None
+        mapped = map_types(utis)
+        kind, _ = classify(mapped.names)
+        if mapped.secret or kind in (Kind.EMPTY, Kind.NON_TEXT):
+            return ClipContent(kind, secret=mapped.secret, type_count=mapped.total)
+        return None
 
     def _fetch(self, seen: list[int]) -> ClipContent | Callable[[], ClipContent]:
         """Every pasteboard access of one read: the content, or the conversion still to do."""
