@@ -26,9 +26,13 @@ terminals talk to the API directly.
 
 ## Limits
 
-- **Experimental.** Tested with Claude Code 2.1.358 in `-p` mode against a fake API: reading and
-  writing files, shell commands, resuming a session. Not yet tested against the real API, or in long
+- **Experimental.** Tested on macOS with Claude Code 2.1.358 in `-p` mode, against the real API and a
+  fake one: reading and writing files, shell commands, resuming a session. Not yet tested in long
   interactive sessions.
+- **A short fake that is also a word damages text and code.** With the fake initials `AS`, the
+  model's `import numpy as np` is restored as `import numpy jd np`. Pick fakes of four letters or
+  more that aren't words, or put the word in `never_reverse`.
+- The model reasons about the persona. Ask how many letters your name has, and it counts the fake's.
 - It translates for as long as it runs. `veil off` doesn't change that; stop the proxy instead.
 - Images and PDFs are sent as they are. `files=` in the log counts them.
 - Your account, your IP address and the way you write still identify you to the provider.
