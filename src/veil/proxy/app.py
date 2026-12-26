@@ -27,6 +27,7 @@ from veil.errors import VeilError
 from veil.proxy.contracts import Chain, History, Json, Refused
 from veil.proxy.requests import translate_request
 from veil.proxy.responses import StreamRestorer, restore_message
+from veil.proxy.toolnames import keep_tool_names
 
 UPSTREAM = "https://api.anthropic.com"
 TOKEN_HEADER = "x-veil-token"  # noqa: S105 - a header name
@@ -76,7 +77,7 @@ def create_app(
     log: Log = lambda line: None,
 ) -> Starlette:
     """`client` has the upstream as its base URL; the caller closes it."""
-    proxy = _Proxy(engine, history, token, port, client, log)
+    proxy = _Proxy(keep_tool_names(engine), history, token, port, client, log)
     methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     return Starlette(routes=[Route("/{path:path}", proxy.handle, methods=methods)])
 

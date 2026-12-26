@@ -576,9 +576,21 @@ def test_no_plaintext_scope_id_or_value_reaches_any_file(path, clock):
     tool_input = {"file_path": "/home/alexs/UNIQUE/thesis.tex"}
     position = bytes(range(7, 39))
     secrets_on_disk = [
-        scope, real, fake, same, restored, original, tool_id, "UNIQUE/thesis.tex", "Thanks", "Doe",
-        "Smith", "Jane", "Alex", "session-9f3c",
-    ]  # fmt: skip
+        scope,
+        real,
+        fake,
+        same,
+        restored,
+        original,
+        tool_id,
+        "UNIQUE/thesis.tex",
+        "Thanks, ",
+        "Doe-UNIQUE",
+        "Smith-UNIQUE",
+        "Jane Doe",
+        "Alex Smith",
+        "session-9f3c",
+    ]  # fmt: skip - no short words: three letters turn up in random bytes by chance
     seen: list[tuple[str, int, bytes]] = []
     leaks: list[tuple[str, str]] = []
 

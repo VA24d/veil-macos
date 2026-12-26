@@ -13,6 +13,7 @@ Thinking blocks and server tool blocks are never touched.
 translated, replayed nor exempted, and every dict key, must be unchanged by `Engine.forward` and
 free of sensitive terms. Otherwise the request is refused. A string is exempt because of what
 was done with it (a replayed block, an opaque id, base64 data), never because of where it sits.
+The one exception is a `name` or `tool_name` that is exactly one of Claude Code's own tools.
 
 **Errors** name a place, never a value: dict keys appear in a path only when they are known
 schema words (`<key>` otherwise). Unexpected shapes are refused too, never passed on unchecked.
@@ -25,6 +26,7 @@ from dataclasses import dataclass
 from veil.engine.matcher import Engine
 from veil.persona import canary
 from veil.proxy.contracts import Chain, History, Json, Refused
+from veil.proxy.toolnames import BUILTIN_TOOLS
 
 MAX_DEPTH = 100  # nesting of dicts and lists; deeper is refused
 ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
@@ -400,7 +402,8 @@ class _Walk:
         if path in self._skip:
             return
         if isinstance(value, str):
-            if path not in self._done and not self._clean(value):
+            tool = value in BUILTIN_TOOLS and path[-1:] in (("name",), ("tool_name",))
+            if not tool and path not in self._done and not self._clean(value):
                 raise self._refuse("untranslated detail", path)
         elif isinstance(value, dict):
             for key, item in value.items():
