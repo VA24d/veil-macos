@@ -48,12 +48,17 @@ def load_template(*, env_only: bool = False) -> dict[str, Any]:
 
 
 def build_hooks(*, warn: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """Build the Claude Code hooks block for SessionStart, PreToolUse, PostToolUse, and Stop."""
+    """Build the Claude Code hooks: SessionStart, UserPromptSubmit, Pre/PostToolUse, Stop."""
     pre_cmd = _hook("pre --warn" if warn else "pre")
     return {
         "SessionStart": [
             {
                 "hooks": [{"type": "command", "command": _hook("session-start")}],
+            }
+        ],
+        "UserPromptSubmit": [
+            {
+                "hooks": [{"type": "command", "command": _hook("prompt"), "timeout": 60}],
             }
         ],
         "PreToolUse": [

@@ -118,6 +118,8 @@ class GuardConfig:
     allow: tuple[str, ...] = ()
     test_command: str | None = None
     second_review: SecondReviewConfig = SecondReviewConfig()
+    snapshots: bool = True  # snapshot the working tree at each prompt and before risky commands
+    ask_risky: bool = True  # ask before a command that can throw work away (risk.py)
 
     @property
     def all_protected(self) -> tuple[str, ...]:
@@ -169,8 +171,16 @@ def load_config(project_dir: Path) -> GuardConfig:
         test_cmd_raw.strip() if isinstance(test_cmd_raw, str) and test_cmd_raw.strip() else None
     )
     second_review = _parse_second_review(data.get("second_review"))
+    for name in ("snapshots", "ask_risky"):
+        if not isinstance(data.get(name, True), bool):
+            raise VeilError(f"invalid {name} in {CONFIG_FILENAME}", exit_code=ExitCode.USAGE)
     return GuardConfig(
-        protected=protected, allow=allow, test_command=test_command, second_review=second_review
+        protected=protected,
+        allow=allow,
+        test_command=test_command,
+        second_review=second_review,
+        snapshots=data.get("snapshots", True),
+        ask_risky=data.get("ask_risky", True),
     )
 
 

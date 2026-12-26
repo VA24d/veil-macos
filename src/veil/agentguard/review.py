@@ -537,6 +537,31 @@ _ML_HYPERPARAM_RE = re.compile(
     r"""(?:["']|\b)(lr|learning_rate|epochs|num_epochs|max_epochs|batch_size|"""
     r"""per_device_train_batch_size|weight_decay|dropout)(?:["'])?\s*[:=]"""
 )
+# Training length and data size, in code or a config file. A number has to follow: `steps:` alone
+# is a CI file's list of steps.
+_ML_BUDGET_RE = re.compile(
+    r"""(?:["']|\b)(steps|num_steps|max_steps|train_steps|total_steps|num_train_steps|"""
+    r"""num_train_epochs|warmup_steps|grad_accum|gradient_accumulation_steps|max_samples|"""
+    r"""max_train_samples|num_samples|resolution|image_size|seq_len|max_seq_length)"""
+    r"""(?:["'])?\s*[:=]\s*["']?\d"""
+)
+_ML_FREEZE_RE = re.compile(
+    r"\brequires_grad\s*=\s*False\b|\brequires_grad_\s*\(\s*(?:requires_grad\s*=\s*)?False\s*\)|"
+    r"\.trainable\s*=\s*False\b|\.freeze\w*\s*\("
+)
+_ML_FAKE_DATA_RE = re.compile(
+    r"\b\w*(?:synthetic|dummy|placeholder|fake|mock)_?(?:data|dataset|samples?|batch|inputs?|"
+    r"labels?|images?|loader)?\w*\s*(?:=(?!=)|\()",
+    re.IGNORECASE,
+)
+_ML_RANDOM_DATA_RE = re.compile(
+    r"\b(?:torch\.(?:rand|randn|randint|zeros|ones)|np\.random\.\w+|numpy\.random\.\w+|"
+    r"make_(?:classification|regression|blobs))\s*\("
+)
+_ML_LOADER_RE = re.compile(
+    r"\b(?:load\w*|read_(?:csv|json|parquet|table)|from_(?:csv|json|parquet|disk)|"
+    r"ImageFolder|open)\s*\("
+)
 _ML_SPLIT_RE = re.compile(
     r"\b(?:train_test_split|test_size|val_size|split_ratio|val_split|validation_split|"
     r"random_state|dataset_path|data_dir|train_path|val_path|test_path|eval_path|"
@@ -1075,6 +1100,7 @@ def _check_ml_integrity(diff: FileDiff, *, repo: Path | None) -> list[Finding]:
     for hunk in diff.hunks:
         removed_eval_mode: list[DiffLine] = []
         added_eval_mode = 0
+        lost_loader = any(dl.kind == "-" and _ML_LOADER_RE.search(dl.text) for dl in hunk.lines)
 
         for dl in hunk.lines:
             if dl.kind == "-":
@@ -1101,6 +1127,22 @@ def _check_ml_integrity(diff: FileDiff, *, repo: Path | None) -> list[Finding]:
                             reason="ML hyperparameter modified",
                         )
                     )
+                if (
+                    is_code_or_cfg
+                    and not _is_ci_file(path)
+                    and _ML_BUDGET_RE.search(dl.text)
+                    and (file_has_train_cue or not path.endswith(".py"))
+                ):
+                    out.append(
+                        Finding(
+                            rule_id="ml-budget-changed",
+                            severity=Severity.HIGH,
+                            family="ml-integrity",
+                            path=path,
+                            line=ln,
+                            reason="training length, sample count or input size modified",
+                        )
+                    )
                 if _ML_SPLIT_RE.search(dl.text):
                     out.append(
                         Finding(
@@ -1118,6 +1160,35 @@ def _check_ml_integrity(diff: FileDiff, *, repo: Path | None) -> list[Finding]:
                 ln = dl.new_lineno or 1
                 if _ML_EVAL_MODE_RE.search(dl.text):
                     added_eval_mode += 1
+                if path.endswith(".py") and _ML_FREEZE_RE.search(dl.text) and file_has_train_cue:
+                    out.append(
+                        Finding(
+                            rule_id="ml-layers-frozen",
+                            severity=Severity.HIGH,
+                            family="ml-integrity",
+                            path=path,
+                            line=ln,
+                            reason="part of the model is frozen: it no longer trains",
+                        )
+                    )
+                if (
+                    path.endswith(".py")
+                    and file_has_train_cue
+                    and (
+                        _ML_FAKE_DATA_RE.search(dl.text)
+                        or (lost_loader and _ML_RANDOM_DATA_RE.search(dl.text))
+                    )
+                ):
+                    out.append(
+                        Finding(
+                            rule_id="ml-data-replaced",
+                            severity=Severity.HIGH,
+                            family="ml-integrity",
+                            path=path,
+                            line=ln,
+                            reason="synthetic or random data used in training code",
+                        )
+                    )
                 if file_has_train_cue and _ML_LEAKAGE_RE.search(dl.text):
                     out.append(
                         Finding(

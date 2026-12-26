@@ -20,6 +20,11 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil agent-guard`: snapshots of the working tree at each prompt and before a risky command
+  (`veil agent-guard snapshots [diff|restore]`); a question before commands that can throw work away;
+  a note when the rules Claude follows changed during a session; review rules for frozen layers,
+  replaced training data and changed training length. Run `veil agent-guard install` again to add
+  the new hook.
 - Opt-in matching of look-alike letters and accents in names (#37): `fold: [confusables, accents]`
   on a name field. Off by default. The reply restores the plain name, not the spoofed spelling.
 - macOS support (`docs/macos.md`):
