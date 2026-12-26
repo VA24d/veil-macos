@@ -13,6 +13,7 @@
 #   - `policy:` is one of SWAP | FPE | SHIFT | GENERALIZE | REDACT | KEEP | ASK | SWAP_NAME_ONLY (ADR-0026).
 #     If omitted, the section default applies (mostly SWAP; FPE for IDs; ASK for sensitive).
 #   - Short forms (≤ 3 characters) need `allow_short: true` or `contexts: [...]`, otherwise you get a warning (W101).
+#   - Don't use a common word as a fake (`AS`, `Will`, `Max`): it is replaced everywhere in a reply, code included (W116).
 #   - Lists (aliases, phrases, forms) are index-aligned: real[i] ↔ fake[i], equal lengths.
 #   - Name fields only (your names, people, work.manager, education.advisor): `fold: [confusables, accents]`
 #     also matches look-alike letters (Cyrillic/Greek inside a Latin word) and, for a form written without

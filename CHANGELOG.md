@@ -31,6 +31,8 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil persona check` warning W116: a fake that is a common word (`AS`, `Will`, `Max`). Restoring a
+  reply would change that word everywhere, in code too.
 - `veil proxy` and `veil env` (experimental): a local proxy that hides your details in what Claude
   Code sends and puts them back in what it receives (#22). See `docs/proxy.md`.
 - `veil persona check` warning W115: two real names that become equal once one of them is

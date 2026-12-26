@@ -43,7 +43,13 @@ def all_findings_of(doc: str) -> list[tuple[str, str]]:
 def test_synthetic_fixture_is_valid():
     report = validate(parse_persona(load_yaml(FIXTURE.read_bytes())))
     assert report.errors == ()
-    assert report.warnings == ()  # notes (I001/I002) are expected
+    # Three fakes are common words (AS, Al, Ranking): other tests rely on them. Notes
+    # (I001/I002) are expected too.
+    assert [(w.code, w.path) for w in report.warnings] == [
+        ("W116", "person.short_name"),
+        ("W116", "person.nicknames[0]"),
+        ("W116", "work[0].team"),
+    ]
 
 
 def test_template_is_valid():

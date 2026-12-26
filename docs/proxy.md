@@ -30,8 +30,9 @@ terminals talk to the API directly.
   fake one: reading and writing files, shell commands, resuming a session. Not yet tested in long
   interactive sessions.
 - **A short fake that is also a word damages text and code.** With the fake initials `AS`, the
-  model's `import numpy as np` is restored as `import numpy jd np`. Pick fakes of four letters or
-  more that aren't words, or put the word in `never_reverse`.
+  model's `import numpy as np` is restored as `import numpy jd np`. Pick fakes that aren't
+  words: `veil persona check` warns (W116) about common ones. If you keep one, put it in
+  `never_reverse`; replies then keep the fake.
 - The model reasons about the persona. Ask how many letters your name has, and it counts the fake's.
 - It translates for as long as it runs. `veil off` doesn't change that; stop the proxy instead.
 - Images and PDFs are sent as they are. `files=` in the log counts them.

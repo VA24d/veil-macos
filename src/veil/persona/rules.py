@@ -22,6 +22,7 @@ Warnings:
   W112  a value made only of invisible characters is ignored (emitted in validate.py)
   W113  a value kept unchanged occurs inside a fake (emitted in validate.py)
   W115  two real values are equal once one of them is folded (`fold`, emitted in validate.py)
+  W116  a fake is a common word: restoring a reply changes that word everywhere
 Notes (validate.py): I001 fake will be generated, I002 real == fake (treated as KEEP).
 
 Every message is a fixed template plus field paths (and, for E018, the required year delta).
@@ -34,6 +35,7 @@ from veil.persona.policy import Policy, effective_policy, is_allowed
 from veil.persona.report import Finding, Severity
 from veil.persona.schema import Persona
 from veil.persona.walk import PairRecord
+from veil.persona.words import COMMON_WORDS
 from veil.text.containment import contains_bounded
 from veil.text.normalize import canon, nfkc
 
@@ -73,6 +75,7 @@ def cross_field_findings(persona: Persona, records: Sequence[PairRecord]) -> lis
     findings.extend(_full_name(persona))
     findings.extend(_relations(persona))
     findings.extend(_never_lists(persona, records))
+    findings.extend(_word_fakes(persona, records))
     findings.extend(_sensitive_overlap(persona, records))
     return findings
 
@@ -364,6 +367,29 @@ def _never_lists(persona: Persona, records: Sequence[PairRecord]) -> Iterable[Fi
                 "W107",
                 item("never_reverse", i),
                 "contains none of your fake forms, so it has no effect",
+            )
+
+
+def _word_fakes(persona: Persona, records: Sequence[PairRecord]) -> Iterable[Finding]:
+    """`allow_short` doesn't silence this: it says a short *real* form may match, and restoring
+    "AS" turns `import numpy as np` into broken code."""
+    settled = {canon(entry) for entry in persona.never_reverse}
+    generalized = {
+        record.form_path(i)
+        for record in records
+        if effective_policy(record.policy, record.path) is Policy.GENERALIZE
+        for i in range(len(record.reals))
+    }
+    for path, real, fake, guarded in _translated_forms(records):
+        word = canon(fake)
+        if guarded or path in generalized or word in settled or word == canon(real):
+            continue  # needs a keyword nearby, never restored, or not changed at all
+        if word in COMMON_WORDS:
+            yield _warning(
+                "W116",
+                path,
+                "the fake is a common word, so restoring a reply changes that word in ordinary "
+                "text and code; pick another fake, or add `contexts`",
             )
 
 

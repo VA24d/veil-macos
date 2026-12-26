@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from tests.conftest import run_python
-from tests.unit.test_check_cli import FIXTURE
+from tests.unit.test_check_cli import FIXTURE, without_word_fakes
 from veil import cli, paths, ui
 from veil.crypto import age
 from veil.crypto.keystore import KEY_FILE, RECIPIENT_FILE, SERVICE, keyring_username
@@ -126,6 +126,7 @@ class TestImportKeyring:
         assert_no_values(out)
 
     def test_check_strict_and_json_on_store(self, veil_home, source, capsys):
+        source.write_text(without_word_fakes(source.read_text(encoding="utf-8")), encoding="utf-8")
         veil("persona", "import", str(source))
         assert veil("persona", "check", "--strict", "--format", "json") == ExitCode.OK
         assert '"errors": 0' in capsys.readouterr().out

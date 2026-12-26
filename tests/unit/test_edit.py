@@ -309,7 +309,8 @@ class TestHappyPath:
         result = run_edit(
             imported, read, FakeEditor(replace("fidelity: semantic", "fidelity: loose"))
         )
-        assert result == edit.EditResult(changed=True, saved=True, warnings=0)
+        # the fixture has three fakes that are common words (W116)
+        assert result == edit.EditResult(changed=True, saved=True, warnings=3)
         after = stored_text(imported)
         assert "fidelity: loose" in after
         assert canary.find_all(after) == [old_canary, old_canary]

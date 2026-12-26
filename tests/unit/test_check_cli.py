@@ -62,8 +62,24 @@ def test_json_format(tmp_path, capsys):
     assert data["findings"][0]["path"] == "people[0]"
 
 
-def test_strict_flag_is_accepted(capsys):
-    assert cli.main(["persona", "check", "--file", str(FIXTURE), "--strict"]) == ExitCode.OK
+def without_word_fakes(text: str) -> str:
+    """The fixture with its three common-word fakes (W116) replaced: no warnings left."""
+    for old, new in (
+        ("fake: AS,", "fake: AZQ,"),
+        ("fake: Al,", "fake: Lexo,"),
+        ("Ranking", "Zorq"),
+    ):
+        assert old in text
+        text = text.replace(old, new)
+    return text
+
+
+def test_strict_turns_warnings_into_errors(tmp_path, capsys):
+    path = tmp_path / "clean.yaml"
+    path.write_text(without_word_fakes(FIXTURE.read_text(encoding="utf-8")), encoding="utf-8")
+    assert cli.main(["persona", "check", "--file", str(path), "--strict"]) == ExitCode.OK
+    assert cli.main(["persona", "check", "--file", str(FIXTURE)]) == ExitCode.OK
+    assert cli.main(["persona", "check", "--file", str(FIXTURE), "--strict"]) != ExitCode.OK
 
 
 def test_missing_file(tmp_path, capsys):
