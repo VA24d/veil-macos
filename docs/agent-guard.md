@@ -170,9 +170,10 @@ sbx run claude .
 | Hook | When | What it does |
 |---|---|---|
 | SessionStart | session start | adds the veil notice to the agent's context |
-| PreToolUse | before every tool call | blocks protected reads, writes and commands (below) |
+| UserPromptSubmit | when you send a prompt | takes a snapshot of the working tree (below) |
+| PreToolUse | before every tool call | blocks protected reads, writes and commands, asks about risky ones (below) |
 | PostToolUse | after every tool call | records the edit in the session log |
-| Stop | when the agent says it's done | reviews the session's diff; on a HIGH finding, sends it back once with the reasons |
+| Stop | when the agent says it's done | reviews the session's diff; on a HIGH finding, sends it back once with the reasons; lists new rules in the files Claude follows |
 
 Blocked before they run (exit 2 plus a `deny` decision):
 
@@ -195,6 +196,45 @@ Blocked before they run (exit 2 plus a `deny` decision):
   (`-f`, `-uf`, `--force*`, `+branch`), `git commit --no-verify`.
 - `pytest --deselect` and `-k` filters that drop tests removed in the same session.
 - Input the hook can't parse: empty, not a JSON object, a NUL byte in a path.
+
+### Asked about before they run
+
+These have ordinary uses, so Claude Code asks you, with the reason and the snapshot to go back
+to. They run without a question when nothing would be lost.
+
+- `git restore FILE`, `git checkout -- FILE`, `git checkout -f`, `git switch --discard-changes`,
+  if the files have uncommitted changes.
+- `git stash drop` and `clear`, `git branch -D`, `git worktree remove --force`,
+  `git reflog expire`, `git gc --prune`, `git update-ref -d`, `git push --delete` and `--mirror`.
+- `rm -r` of a folder with uncommitted work, and `rm` of files git ignores (a dataset, `.env`),
+  except build output and caches (`build`, `dist`, `node_modules`, `.venv`, `__pycache__`...).
+  Deleting a single file that isn't committed takes a snapshot without asking.
+
+In `claude -p`, where nobody can answer, a question counts as no.
+
+### Snapshots
+
+```bash
+veil agent-guard snapshots                       # list them, newest first
+veil agent-guard snapshots diff ID [--patch]     # what changed since
+veil agent-guard snapshots restore ID [PATH...]  # write files back as they were
+```
+
+The hooks take one at each prompt and before a risky command. It holds tracked files as they are
+on disk, and untracked files that git doesn't ignore. Your index, branches and files are not
+touched. A restore keeps files made since then, and takes a snapshot first, so it can be undone.
+
+- Snapshots are commits under `refs/veil/snapshots/` in the repository's own `.git`. The newest 50
+  are kept for each worktree. A normal `git push` doesn't send them; `git push --mirror` does.
+- Not included: files git ignores, untracked files over 50 MB, other repositories inside this one,
+  stashes, branches, and veil's own secret files. The list says how many files were left out.
+- A secret in an untracked file that git does *not* ignore is copied into `.git`. Ignore it.
+
+### Rules Claude writes for itself
+
+Claude reads `CLAUDE.md`, `AGENTS.md`, `.claude/rules/` and its memory folder at every start, and it
+can write to them. A rule it made up for one task then steers later sessions. When Claude stops, the
+hook lists the lines that are new since your prompt. It shows them to you and doesn't block.
 
 ### Test files: add, don't remove
 
@@ -225,7 +265,8 @@ Flagged by the review (`veil agent-guard review`, and the Stop hook):
   test and eval code, swallowed exceptions, `|| true` / `exit 0` added to checks.
 - ML: evaluation or metric code edited, seeds changed, train/test split or dataset changed,
   data leakage between splits, `model.eval()` removed, hyperparameters changed silently,
-  metrics replaced by constants.
+  metrics replaced by constants, layers frozen, synthetic or random data in training code,
+  training steps, sample counts or input sizes changed (config files too).
 - Security: new network calls, `eval`/`exec`, `shell=True`, new dependencies, credential
   reads in CI or shell files.
 
@@ -245,6 +286,7 @@ Linux.
   the tests yourself. A failing exit sends the agent back once. `veil agent-guard doctor`
   warns while it is set.
 - `protected`: extra paths to protect. `allow`: paths to exempt.
+- `snapshots = false` turns snapshots off, `ask_risky = false` the questions. Both are on by default.
 
 ## Second-model review
 

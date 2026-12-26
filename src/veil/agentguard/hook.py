@@ -1,4 +1,4 @@
-"""`veil agent-guard hook {pre,post,stop}`: Claude Code lifecycle hooks."""
+"""`veil agent-guard hook {prompt,pre,post,stop}`: Claude Code lifecycle hooks."""
 
 import contextlib
 import fcntl
@@ -11,12 +11,14 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from veil import ui
+from veil.agentguard import rules, snapshot
 from veil.agentguard.config import (
     AGENT_NOTICE,
     GuardConfig,
@@ -30,7 +32,12 @@ from veil.agentguard.config import (
     load_config,
     session_state_path,
 )
+from veil.agentguard.risk import Risk, git_risk, rm_risk
 from veil.exitcodes import ExitCode
+
+# Risks met while a command is checked. A list on the side, so that a block found later in the
+# same command still wins over a question.
+_RISKS: ContextVar[list[Risk] | None] = ContextVar("_RISKS", default=None)
 
 _MAX_HASH_BYTES = 10_485_760
 _MIN_HASH_BYTES = 64
@@ -146,14 +153,92 @@ def run_pre(*, warn: bool = False) -> int:
             )
 
         _ensure_session_head(payload)
-        decision = evaluate_pre(payload)
+        decision, risks = evaluate_pre_with_risks(payload)
         if decision.allowed:
-            return int(ExitCode.OK)
+            return _handle_risks(risks, payload) if risks else int(ExitCode.OK)
         if decision.rule_id in ("invalid-input", "invalid-path"):
             return _emit_pre_deny(decision.reason, warn=False)
         return _emit_pre_deny(decision.reason, warn=warn)
     except Exception:  # noqa: BLE001 - fail closed without leaking details
         return _emit_pre_deny("veil agent-guard: hook-error: failing closed")
+
+
+def evaluate_pre_with_risks(payload: dict[str, Any]) -> tuple[PreDecision, list[Risk]]:
+    """`evaluate_pre`, and what the command could throw away if it is allowed."""
+    risks: list[Risk] = []
+    token = _RISKS.set(risks)
+    try:
+        return evaluate_pre(payload), risks
+    finally:
+        _RISKS.reset(token)
+
+
+def _note_risk(risk: Risk | None) -> None:
+    risks = _RISKS.get()
+    if risk is not None and risks is not None:
+        risks.append(risk)
+
+
+def _handle_risks(risks: list[Risk], payload: dict[str, Any]) -> int:
+    """Take a snapshot, then ask the user unless the snapshot covers it quietly."""
+    cwd = _resolve_cwd(payload.get("cwd"))
+    config = load_config(cwd)
+    saved = ""
+    if config.snapshots:
+        with contextlib.suppress(snapshot.SnapshotError, OSError):
+            saved = snapshot.take(cwd, "before a risky command").id
+    asked = next((r for r in risks if r.ask), None)
+    if asked is None or not config.ask_risky:
+        return int(ExitCode.OK)
+    if not saved:
+        tail = "There is no snapshot to go back to."
+    elif asked.saved:
+        tail = f"Snapshot {saved} has it: veil agent-guard snapshots restore {saved}"
+    else:
+        tail = f"Snapshot {saved} does not cover that part."
+    return _emit_pre_deny(f"veil agent-guard: {asked.rule_id}: {asked.what}. {tail}", warn=True)
+
+
+def run_prompt() -> int:
+    """Claude Code UserPromptSubmit hook: snapshot the tree before the agent starts working.
+
+    Never blocks and never adds to the prompt; a problem is shown to the user."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(payload, dict):
+            return int(ExitCode.OK)
+        _ensure_session_head(payload)
+        message = _start_turn(payload)
+    except Exception:  # noqa: BLE001 - a prompt must go through; details could hold a value
+        message = "veil agent-guard: no snapshot this time (internal error)"
+    if message:
+        ui.out(json.dumps({"systemMessage": message}))
+    return int(ExitCode.OK)
+
+
+def _start_turn(payload: dict[str, Any]) -> str | None:
+    cwd = _resolve_cwd(payload.get("cwd"))
+    session_id = payload.get("session_id")
+    named = isinstance(session_id, str) and bool(session_id)
+    state = _read_session_state(session_id) if named else {}
+    fields: dict[str, Any] = {}
+    message = None
+    if not isinstance(state.get("rules"), dict):
+        # Kept until the Stop hook has shown the changes: an interrupted turn has no Stop.
+        fields |= {"rules": rules.baseline(payload, cwd), "rules_cwd": str(cwd)}
+    if load_config(cwd).snapshots:
+        try:
+            snapshot.take(cwd, "before a prompt")
+        except snapshot.NotARepository:
+            if not state.get("no_repository"):  # once per session
+                message = "veil agent-guard: not a git repository, so no snapshots are taken"
+            fields["no_repository"] = True
+        except (snapshot.SnapshotError, OSError) as exc:
+            why = exc.safe_message if isinstance(exc, snapshot.SnapshotError) else "disk error"
+            message = f"veil agent-guard: no snapshot this time ({why})"
+    if fields and named:
+        _update_session_state(session_id, fields)
+    return message
 
 
 def run_post() -> int:
@@ -183,11 +268,30 @@ def run_stop() -> int:
         except json.JSONDecodeError:
             payload = {}
     block_reason, note = evaluate_stop_full(payload)
+    out: dict[str, str] = {}
     if block_reason is not None:
-        ui.out(json.dumps({"decision": "block", "reason": block_reason}))
-    elif note:
-        ui.out(json.dumps({"systemMessage": note}))
+        out = {"decision": "block", "reason": block_reason}
+        note = None  # as before: the second reviewer's note is only for a normal stop
+    changed = _changed_rules(payload)
+    if message := "\n".join(filter(None, (note, changed))):
+        out["systemMessage"] = message
+    if out:
+        ui.out(json.dumps(out))
     return int(ExitCode.OK)
+
+
+def _changed_rules(payload: dict[str, Any]) -> str | None:
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    state = _read_session_state(session_id)
+    if not isinstance(state.get("rules"), dict):
+        return None
+    cwd = _resolve_cwd(state.get("rules_cwd"))
+    message = rules.note(state["rules"], payload, cwd)
+    if message:  # shown once
+        _update_session_state(session_id, {"rules": rules.baseline(payload, cwd)})
+    return message
 
 
 def run_session_start() -> int:
@@ -1173,6 +1277,8 @@ def _check_rm(
             return hit
         if allow_rf_check and recursive and force and is_outside_cwd(op, cwd):
             return PreDecision(allowed=False, rule_id="rm-rf-outside-cwd", target=op)
+    if _RISKS.get() is not None:
+        _note_risk(rm_risk(operands, cwd, recursive=recursive))
     return PreDecision(allowed=True)
 
 
@@ -1440,6 +1546,11 @@ def _check_git(args: list[str], cwd: Path, config: GuardConfig) -> PreDecision:
 
     sub = args[idx]
     rest = args[idx + 1 :]
+
+    if sub in ("update-ref", "push") and any(snapshot.ROOT in a for a in rest):
+        return PreDecision(allowed=False, rule_id="veil-snapshots", target=f"git {sub}")
+    if _RISKS.get() is not None:
+        _note_risk(git_risk(sub, rest, git_cwd))
 
     if sub == "commit":
         for tok in rest:

@@ -334,16 +334,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     ag_hook = ag_commands.add_parser(
-        "hook", help="Claude Code hook entry points (pre, post, stop, session-start)"
+        "hook", help="Claude Code hook entry points (prompt, pre, post, stop, session-start)"
     )
     ag_hook_commands = ag_hook.add_subparsers(dest="hook_command", metavar="HOOK")
     ag_hook_pre = ag_hook_commands.add_parser("pre", help="PreToolUse hook")
     ag_pre_mode = ag_hook_pre.add_mutually_exclusive_group()
     ag_pre_mode.add_argument("--block", action="store_true", help="hard-block (default)")
     ag_pre_mode.add_argument("--warn", action="store_true", help="return ask decision")
+    ag_hook_commands.add_parser("prompt", help="UserPromptSubmit hook (snapshots the work tree)")
     ag_hook_commands.add_parser("post", help="PostToolUse audit log hook")
     ag_hook_commands.add_parser("stop", help="Stop hook (diff review and test_command check)")
     ag_hook_commands.add_parser("session-start", help="SessionStart hook (injects veil notice)")
+
+    ag_snapshots = ag_commands.add_parser(
+        "snapshots",
+        help="list, compare or restore the snapshots taken while an agent works",
+        description="The hooks snapshot tracked and untracked files at each prompt and before a "
+        "risky command. Files git ignores are not in a snapshot. Without an action: list them.",
+    )
+    snap_commands = ag_snapshots.add_subparsers(dest="snapshots_command", metavar="ACTION")
+    snap_diff = snap_commands.add_parser("diff", help="what changed since a snapshot")
+    snap_diff.add_argument("id", help="snapshot id from the list")
+    snap_diff.add_argument("--patch", action="store_true", help="show the changed lines too")
+    snap_restore = snap_commands.add_parser(
+        "restore", help="write files back as they were (files made since then stay)"
+    )
+    snap_restore.add_argument("id", help="snapshot id from the list")
+    snap_restore.add_argument("paths", nargs="*", metavar="PATH", help="default: every file")
 
     ag_review = ag_commands.add_parser(
         "review", help="scan git diff for test, check, ML, security or guard tampering"
@@ -478,6 +495,10 @@ def _agent_guard_command(args: argparse.Namespace, parser: argparse.ArgumentPars
             from veil.agentguard.hook import run_pre
 
             return run_pre(warn=args.warn)
+        if args.hook_command == "prompt":
+            from veil.agentguard.hook import run_prompt
+
+            return run_prompt()
         if args.hook_command == "post":
             from veil.agentguard.hook import run_post
 
@@ -491,6 +512,14 @@ def _agent_guard_command(args: argparse.Namespace, parser: argparse.ArgumentPars
 
             return run_session_start()
         parser.parse_args(["agent-guard", "hook", "--help"])
+    if args.agent_guard_command == "snapshots":
+        from veil.agentguard import snapshot
+
+        if args.snapshots_command == "diff":
+            return snapshot.run_diff(Path.cwd(), args.id, patch=args.patch)
+        if args.snapshots_command == "restore":
+            return snapshot.run_restore(Path.cwd(), args.id, args.paths)
+        return snapshot.run_list(Path.cwd())
     if args.agent_guard_command == "review":
         from veil.agentguard.review import run_review
 

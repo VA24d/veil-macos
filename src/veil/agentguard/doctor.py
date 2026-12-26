@@ -21,7 +21,7 @@ from veil.exitcodes import ExitCode
 _MAX_SETTINGS_BYTES = 1_048_576
 _HOOK_MARK = " -m veil agent-guard hook "
 _VEIL_HOOK_PREFIX = "veil agent-guard hook "
-_HOOK_EVENTS = ("SessionStart", "PreToolUse", "PostToolUse", "Stop")
+_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
 _NOTICE_FILES = ("CLAUDE.md", "AGENTS.md")
 _NOTICE_BEGIN = "<!-- veil:begin -->"
 _DEFAULT_CLEANUP_DAYS = 30

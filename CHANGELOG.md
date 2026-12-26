@@ -31,9 +31,16 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil proxy` and `veil env` (experimental): a local proxy that hides your details in what Claude
+  Code sends and puts them back in what it receives (#22). See `docs/proxy.md`.
 - `veil persona check` warning W115: two real names that become equal once one of them is
   folded (`Jane` with accents folded, and someone called `Jáne`) (#79). GETTING-STARTED now
   lists what `fold` does not cover.
+- `veil agent-guard`: snapshots of the working tree at each prompt and before a risky command
+  (`veil agent-guard snapshots [diff|restore]`); a question before commands that can throw work away;
+  a note when the rules Claude follows changed during a session; review rules for frozen layers,
+  replaced training data and changed training length. Run `veil agent-guard install` again to add
+  the new hook.
 - Opt-in matching of look-alike letters and accents in names (#37): `fold: [confusables, accents]`
   on a name field. Off by default. The reply restores the plain name, not the spoofed spelling.
 - Names split by a hyphenated line break (`Jane Do-` / `e`) are now matched (#35). The break is

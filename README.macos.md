@@ -89,6 +89,16 @@ veil status                                     # ON or OFF
 
 Measurements, the backends and the RAM disk: [docs/macos.md](docs/macos.md).
 
+## Claude Code: `veil proxy` (experimental)
+
+```bash
+veil proxy                    # in one terminal
+eval "$(veil env)" && claude  # in another
+```
+
+Claude Code works on your real files; the API sees the persona. Read the limits first:
+[`docs/proxy.md`](docs/proxy.md).
+
 ## Coding agents: `veil agent-guard`
 
 ```bash
