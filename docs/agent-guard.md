@@ -69,8 +69,10 @@ to `veil agent-guard install` once you know the rules fit your workflow.
   `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and `DISABLE_FEEDBACK_COMMAND` set to `1`. Claude Code
   then sends no usage metrics or error reports for the project, doesn't show the session
   survey (whose follow-up question uploads the transcript), and turns off `/feedback`, `/bug`
-  and `/share`, which upload the conversation and keep it for 5 years. Auto-update and Remote
-  Control keep working. See [Telemetry](#telemetry) for turning these off in every project.
+  and `/share`, which upload the conversation and keep it for 5 years. Auto-update keeps working.
+  `DISABLE_TELEMETRY` also stops Claude Code fetching feature flags, which
+  [can make Remote Control unavailable](https://code.claude.com/docs/en/data-usage). See
+  [Telemetry](#telemetry) for turning these off in every project.
 - `.claude/agent-guard.installed.json`: a record of what install added (deny rules, sandbox
   keys, env entries, hooks) and which values it overwrote. `uninstall` reverses exactly
   that. Before it rewrites `.claude/settings.json`, install keeps the old file as
@@ -135,10 +137,11 @@ veil agent-guard telemetry on                   # put the user settings back (--
 - `status` lists each layer (every project, this project, this project's local settings,
   your shell), then what Claude Code does with them all combined. It exits 1 while
   something is still sent.
+- Remote Control can become unavailable while telemetry is off, because `DISABLE_TELEMETRY` also
+  stops Claude Code fetching feature flags. If you need Remote Control, run `telemetry on`.
 - veil leaves `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` alone, because it also stops
-  auto-update, plugin auto-update and feature flags, which Remote Control needs. If you set it
-  yourself, `status` and `doctor` count it: Claude Code treats any non-empty value as on,
-  `0` and `false` included.
+  auto-update and plugin auto-update. If you set it yourself, `status` and `doctor` count it:
+  Claude Code treats any non-empty value as on, `0` and `false` included.
 
 ## Optional: Docker Sandboxes (`sbx`)
 
