@@ -20,6 +20,7 @@
       "Bash(*busctl*)", "Bash(*dbus-send*)", "Bash(*qdbus*)",
       "Bash(*persona.yaml*)", "Bash(*.age*)", "Bash(*store.db*)",
       "Bash(*veil install-shortcuts*)",
+      "Bash(*veil passthrough*)", "Bash(*veil bypass*)",
       "Bash(*security find-generic-password*)", "Bash(*security find-internet-password*)",
       "Bash(*security dump-keychain*)", "Bash(*security export*)",
       "Bash(*security delete-generic-password*)", "Bash(*security unlock-keychain*)",

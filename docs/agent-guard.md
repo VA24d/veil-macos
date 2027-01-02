@@ -188,7 +188,8 @@ Blocked before they run (exit 2 plus a `deny` decision):
   `busctl`, `dbus-send`, `qdbus`. Quote tricks such as
   `p''bpaste` are caught.
 - `veil off`, `veil reverse`, `veil persona edit`, `veil install-shortcuts` (also with
-  `--print` and `--status`; run those yourself) and the other human-only veil commands;
+  `--print` and `--status`; run those yourself), `veil passthrough`, `veil bypass` and the other
+  human-only veil commands;
   `launchctl` or `systemctl` on veil's watcher.
 - The guard itself: `.claude/settings*.json`, `.veil-agent-guard.toml`, `.git/config`,
   `.git/hooks/`, and its log directory.

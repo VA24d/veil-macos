@@ -24,6 +24,50 @@ terminals talk to the API directly.
   that starts with `veil:` and names the place, never the value, and nothing is sent.
 - Logs routes, status codes and counts. Never text.
 
+## On, off and unprotected
+
+The proxy translates for as long as it runs. `veil on`, `veil off` and `veil toggle` are the
+clipboard switch and never change it. `veil status` shows the clipboard on one line and the proxy
+on the next; its exit code describes the clipboard only. It looks at ports 8787 and 8788, so a
+proxy on another port is not listed.
+
+No request can switch translation off. The proxy refuses any request that carries an `x-veil`
+header (its own token header, `x-veil-token`, is the exception) and sends nothing.
+
+To send your real details on purpose there are two commands. Both ask you to type a word at a
+terminal, and agent-guard denies both to agents.
+
+**A new unprotected session.**
+
+```bash
+veil bypass         # type: unprotected
+```
+
+This starts `claude` as a new conversation, without a proxy address on this machine and without
+veil's header. It takes no Claude Code options, so `--resume`, `--continue` and `--fork-session`
+are refused: they would send an earlier conversation with your real details. Don't use `/resume`
+inside that session for the same reason; veil can't block it there. If your Claude Code settings
+file sets `ANTHROPIC_BASE_URL` to the proxy, the session's requests are refused.
+
+**A passthrough proxy**, which forwards requests and answers unchanged:
+
+```bash
+veil passthrough --for 30m           # type: passthrough. 1m to 24h; without --for, until Control+C
+eval "$(veil passthrough env)"       # in another terminal
+claude
+```
+
+It is a separate process on port 8788 with a token made at each start, so a session pointed at
+the translating proxy can't reach it. It doesn't read your persona or key. Its mode can't be
+changed while it runs, and it exits when the time is up.
+
+## If the proxy stops
+
+Requests from its sessions fail. Nothing retries against the API directly or removes
+`ANTHROPIC_BASE_URL`. If `veil proxy` crashes, is killed or its terminal is closed, a small
+second process shows a critical notification. Stopping it with Control+C shows none. Start
+`veil proxy` again; don't unset the variable in a session that was using it.
+
 ## Limits
 
 - **Experimental.** Tested on macOS with Claude Code 2.1.358 in `-p` mode, against the real API and a
@@ -34,7 +78,6 @@ terminals talk to the API directly.
   words: `veil persona check` warns (W116) about common ones. If you keep one, put it in
   `never_reverse`; replies then keep the fake.
 - The model reasons about the persona. Ask how many letters your name has, and it counts the fake's.
-- It translates for as long as it runs. `veil off` doesn't change that; stop the proxy instead.
 - Images and PDFs are sent as they are. `files=` in the log counts them.
 - Your account, your IP address and the way you write still identify you to the provider.
 - If a file really contains one of the persona's fake names, an edit can turn it into your real

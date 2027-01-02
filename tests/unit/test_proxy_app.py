@@ -181,7 +181,6 @@ def test_headers_pass_except_veils_own_and_the_connection_ones(engine):
         "authorization": "Bearer jane-doe-by-chance",
         "anthropic-beta": "a-1,b-2",
         "anthropic-new-thing": "x",
-        "x-veil-other": "1",
         "cookie": "a=b",
         "connection": "x-hop",
         "x-hop": "1",
@@ -190,7 +189,7 @@ def test_headers_pass_except_veils_own_and_the_connection_ones(engine):
     sent = rig.requests[-1].headers
     for name in ("authorization", "anthropic-beta", "anthropic-new-thing"):
         assert sent[name] == given[name]
-    for name in ("x-veil-token", "x-veil-other", "cookie", "x-hop"):
+    for name in ("x-veil-token", "cookie", "x-hop"):
         assert name not in sent
     assert sent["host"] == "api.example.test"
     assert sent["accept-encoding"] == "identity"
