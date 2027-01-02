@@ -4,7 +4,7 @@ import unicodedata
 from pathlib import Path
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from veil.engine import academic, reference
@@ -268,10 +268,16 @@ FILLER = st.sampled_from(["the", "report", "42", "notes", "ok", "timeout", "Jane
 # No empty separator: gluing tokens makes casings like "DOEJane" that no different-length fake can
 # mirror, so they cannot round-trip (documented limit, like full-width spellings).
 SEP = st.sampled_from([" ", "\n", ", ", ".", "/", "@", "-"])
+# #83: "orion" → "kepler" is one letter longer and used to push "XYZIT" out of the window of
+# "2nd year" in reverse only.
+EDGE_OF_WINDOW = [
+    (bit, " ") for bit in ["2nd year", "Jane", "Jane", "Jane", "ssh orion", "Block 2", "Block 2"]
+] + [("Block 2", ", "), ("timeout", " "), ("XYZIT", " ")]
 
 
 @settings(max_examples=400)
 @given(st.lists(st.tuples(st.one_of(REAL_BITS, FILLER, FAKE_BITS), SEP), max_size=14))
+@example(EDGE_OF_WINDOW)
 def test_property_round_trip_for_text_without_fake_forms(engine, parts):
     """M1.5 DoD: reverse(forward(x)) == x whenever x has no fake forms (and is NFKC)."""
     text = "".join(a + b for a, b in parts)
@@ -287,6 +293,16 @@ def test_property_engine_still_matches_reference(lex, engine, parts):
     assume(unicodedata.normalize("NFKC", text) == text)
     assert engine.forward(text) == reference.forward(text, lex)
     assert engine.reverse(text) == reference.reverse(text, lex)
+
+
+def test_the_sentence_of_issue_83_round_trips_in_both_engines(lex, engine):
+    text = "".join(a + b for a, b in EDGE_OF_WINDOW)
+    assert text == "2nd year Jane Jane Jane ssh orion Block 2 Block 2 Block 2, timeout XYZIT "
+    out = engine.forward(text)
+    assert out == reference.forward(text, lex)
+    assert out.startswith("3rd year")
+    assert engine.reverse(out) == text
+    assert reference.reverse(out, lex) == text
 
 
 class TestAcademicProfile:

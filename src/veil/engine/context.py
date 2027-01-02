@@ -5,15 +5,26 @@ within the entity's window (`meta context_window`, default DEFAULT_WINDOW). Boun
 a degree keyword "MS" must not be "found" inside "items".
 
 The window is measured in length-independent units, not characters: every character outside the
-already-replaced spans counts 1, every replaced span counts 1 in total. Translation changes
-lengths ("JANE DOE" → "ALEX SMITH"), so a character window that held forward could fail in
-reverse and break the round trip. The replaced spans come from the *unguarded* forms, which
-match the same text in both directions, so the distance between a guarded phrase and its
-keyword is the same forward and in reverse.
+spans below counts 1, every such span counts 1 in total. Translation changes lengths ("JANE
+DOE" → "ALEX SMITH"), so a character window that held forward could fail in reverse and break
+the round trip. The spans are:
+
+- what the *unguarded* forms match: they are replaced in both directions;
+- every occurrence of a guarded name, in its real or its fake spelling, whether or not it has
+  context there (#83). One that is translated has the other spelling on the way back, and one
+  left alone is unchanged, so both directions must see the same set of spellings.
+
+A name that overlaps another one without being the same words ("orion" inside an unguarded
+"orion west") can still measure differently in the two directions.
 """
 
+from bisect import bisect_left
+from collections.abc import Iterable
+
+from veil.engine.forms import Form
 from veil.persona.model import Entity
 from veil.text.containment import PreparedText, Span, find_bounded
+from veil.text.skeleton import effective_folds
 
 DEFAULT_WINDOW = 200
 
@@ -23,8 +34,51 @@ def window_of(entity: Entity) -> int:
     return int(value) if value.isdigit() else DEFAULT_WINDOW
 
 
+def guarded_spellings(forms: Iterable[Form]) -> tuple[tuple[str, frozenset[str]], ...]:
+    """Every guarded name of the forward forms, real and fake spelling, each with the folds to
+    find it with. Both directions search all of them."""
+    found = (
+        (spelling, effective_folds(spelling, form.entity.fold))
+        for form in forms
+        if form.entity.contexts
+        for spelling in (form.variant.real, form.variant.fake)
+    )
+    return tuple(dict.fromkeys(found))
+
+
+def unit_spans(
+    unguarded: list[tuple[int, int]], guarded: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The spans that count one unit each: the unguarded ones (sorted, non-overlapping) and,
+    leftmost-longest, the guarded names (sorted by start, longest first).
+
+    A guarded name that covers only part of an unguarded span is left out and counts letter by
+    letter. So a span here only ever joins units together: no distance is longer than it would
+    be over the unguarded spans alone, and no name drops out of its window."""
+    names: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in guarded:
+        if start < cursor:
+            continue
+        first = bisect_left(unguarded, (start,))  # the first span starting at `start` or later
+        if first and unguarded[first - 1][1] > start:
+            continue  # starts inside an unguarded span
+        last = bisect_left(unguarded, (end,))
+        if last and unguarded[last - 1][1] > end:
+            continue  # ends inside one
+        names.append((start, end))
+        cursor = end
+    starts = [start for start, _ in names]
+    alone = []
+    for start, end in unguarded:
+        before = bisect_left(starts, start + 1)  # names starting at or before `start`
+        if not before or names[before - 1][1] < end:
+            alone.append((start, end))
+    return sorted(names + alone)
+
+
 class Distances:
-    """Unit distances over a text, given the (sorted, non-overlapping) replaced spans."""
+    """Unit distances over a text, given the (sorted, non-overlapping) one-unit spans."""
 
     def __init__(self, length: int, spans: list[tuple[int, int]]) -> None:
         prefix = [0] * (length + 1)
@@ -37,7 +91,7 @@ class Distances:
             if current is None or pos < current[0]:
                 units += 1  # an ordinary character
             elif pos == current[0]:
-                units += 1  # a replaced span: one unit, whatever its length
+                units += 1  # a span: one unit, whatever its length
             prefix[pos + 1] = units
         self._prefix = prefix
 

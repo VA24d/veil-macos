@@ -8,6 +8,12 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Fixed
 
+- A name with `contexts` at the edge of its context window was translated on the way out and not
+  restored, so the fake stayed in the answer (#83). Every guarded name now counts one unit of
+  distance in its real and its fake spelling, translated or not, so both directions measure the
+  same. Because distances only get shorter, some names just outside a window before are now
+  translated; none that were translated before are left. A guarded name that is part of another
+  name, or holds part of one, can still leave a fake in the answer at the edge of a window.
 - `veil persona check` now takes `fold` into account (#79). A fake that holds a real name only
   once look-alikes or accents are folded away (`Jane` with `fold: [accents]`, and a fake
   `Jané Holt`) is reported as E014 (E012 when the whole fake folds onto it), because the engine

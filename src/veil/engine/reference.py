@@ -3,7 +3,8 @@
 Semantics (spec v0.2 §5.3), deliberately naive:
 - candidates: every bounded occurrence of every form (M0 `find_bounded`, case-insensitive);
 - a form whose entity has `contexts` counts only if a context keyword occurs (bounded) within
-  the entity's window, measured in length-independent units (context.py);
+  the entity's window, measured in length-independent units (context.py): what the unguarded
+  forms match, and every guarded name in either spelling, count one unit each;
 - a candidate overlapping an occurrence of a `never_translate` (forward) or `never_reverse`
    (reverse) phrase is skipped ("Smith" inside "Alex Smith Stadium" stays);
 - a candidate that would split a base character from its combining marks is skipped;
@@ -27,7 +28,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from veil.engine.context import Distances, context_near
+from veil.engine.context import Distances, context_near, guarded_spellings, unit_spans
 from veil.engine.lexicon import Form, Lexicon
 from veil.text.containment import PreparedText, find_bounded
 from veil.text.normalize import _dropped_at
@@ -43,16 +44,32 @@ class Match:
     folded: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _Name:
+    """A guarded name found only to measure distances."""
+
+    start: int
+    end: int
+    found: str
+
+
 def forward(text: str, lexicon: Lexicon) -> str:
-    return _apply(text, lexicon.forward, lexicon.never_translate, fold=True)
+    guarded = guarded_spellings(lexicon.forward)
+    return _apply(text, lexicon.forward, lexicon.never_translate, fold=True, guarded=guarded)
 
 
 def reverse(text: str, lexicon: Lexicon) -> str:
-    return _apply(text, lexicon.reverse, lexicon.never_reverse | lexicon.never_translate)
+    skip = lexicon.never_reverse | lexicon.never_translate
+    return _apply(text, lexicon.reverse, skip, guarded=guarded_spellings(lexicon.forward))
 
 
 def matches(
-    text: str, forms: tuple[Form, ...], skip: frozenset[str], *, fold: bool = False
+    text: str,
+    forms: tuple[Form, ...],
+    skip: frozenset[str],
+    *,
+    fold: bool = False,
+    guarded: tuple[tuple[str, frozenset[str]], ...] = (),
 ) -> tuple[str, list[Match]]:
     """(the NFKC text, chosen matches in order)."""
     prepared = PreparedText(text)
@@ -92,14 +109,21 @@ def matches(
         )
     ]
     candidates.sort(key=lambda m: (m.start, -(m.end - m.start), m.folded))
-    # Context guards, measured in units over the spans the unguarded forms replace.
+    # Context guards, measured in units over what the unguarded forms match and the guarded
+    # names in either spelling.
+    plain = [m for m in candidates if not m.form.entity.contexts]
     unguarded: list[tuple[int, int]] = []
     cursor = 0
-    for m in _apart([m for m in candidates if not m.form.entity.contexts]):
+    for m in _apart(plain):
         if m.start >= cursor:
             unguarded.append((m.start, m.end))
             cursor = m.end
-    distances = Distances(len(prepared.text), unguarded)
+    names = _guarded_names(prepared, guarded)
+    either: list[Match | _Name] = [*plain, *names]
+    apart = [n for n in names if not _between_two(n.start, n.found, either)]
+    distances = Distances(
+        len(prepared.text), unit_spans(unguarded, [(n.start, n.end) for n in apart])
+    )
     found: dict[str, list] = {}
     candidates = _apart(
         [
@@ -117,8 +141,32 @@ def matches(
     return prepared.text, chosen
 
 
-def _apply(text: str, forms: tuple[Form, ...], skip: frozenset[str], *, fold: bool = False) -> str:
-    normalized, chosen = matches(text, forms, skip, fold=fold)
+def _guarded_names(
+    prepared: PreparedText, guarded: tuple[tuple[str, frozenset[str]], ...]
+) -> list[_Name]:
+    """Every guarded spelling in the text (or its skeleton), by start and longest first."""
+    found: dict[tuple[int, int], str] = {}
+    for spelling, folds in guarded:
+        views = [prepared]
+        if folds:
+            views.append(PreparedText.from_normalized(skeleton(prepared.text, folds)))
+        for hay in views:
+            for span in find_bounded(spelling, hay):
+                if not _splits_cluster(prepared.text, span.start, span.end):
+                    found.setdefault((span.start, span.end), hay.text[span.start : span.end])
+    order = sorted(found, key=lambda s: (s[0], -s[1]))
+    return [_Name(start, end, found[start, end]) for start, end in order]
+
+
+def _apply(
+    text: str,
+    forms: tuple[Form, ...],
+    skip: frozenset[str],
+    *,
+    fold: bool = False,
+    guarded: tuple[tuple[str, frozenset[str]], ...] = (),
+) -> str:
+    normalized, chosen = matches(text, forms, skip, fold=fold, guarded=guarded)
     out: list[str] = []
     cursor = 0
     for m in chosen:
@@ -163,7 +211,7 @@ def _without_breaks(found: str) -> str:
     return found
 
 
-def _between_two(offset: int, found: str, candidates: list[Match]) -> bool:
+def _between_two(offset: int, found: str, candidates: list[Match] | list[Match | _Name]) -> bool:
     """Whether `found`, which begins at `offset`, runs over a break between two candidates."""
     for start, end in _breaks(found):
         before = any(m.end == offset + start for m in candidates)

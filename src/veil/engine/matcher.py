@@ -25,13 +25,21 @@ import unicodedata
 from dataclasses import dataclass
 from functools import cached_property
 
-from veil.engine.context import Distances, context_near, overlaps_any
+from veil.engine.context import (
+    Distances,
+    context_near,
+    guarded_spellings,
+    overlaps_any,
+    unit_spans,
+)
 from veil.engine.forms import Form, Lexicon, raw_whitespace
 from veil.engine.residue import NAME_KINDS, Residue
 from veil.text.aho import Hit, PatternIndex
 from veil.text.containment import PreparedText
 from veil.text.normalize import hyphen_breaks, join_breaks
 from veil.text.skeleton import effective_folds, skeleton
+
+_NAME = -1  # the "pattern" of a guarded name found only to measure distances
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +123,15 @@ class Matcher:
     """One direction (forward or reverse) of the translation."""
 
     def __init__(
-        self, forms: tuple[Form, ...], skip: frozenset[str], *, fold: bool = False
+        self,
+        forms: tuple[Form, ...],
+        skip: frozenset[str],
+        *,
+        fold: bool = False,
+        guarded: tuple[tuple[str, frozenset[str]], ...] = (),
     ) -> None:
+        """`guarded`: every spelling of every guarded name, both sides, with its folds
+        (context.guarded_spellings). It only measures context windows, never translates."""
         self.forms = forms
         self.skip = skip
         self._index = PatternIndex([f.variant.real for f in forms])
@@ -130,6 +145,13 @@ class Matcher:
             (folds, PatternIndex([forms[i].variant.real for i in ids]), ids)
             for folds, ids in groups.items()
         ]
+        self.guarded = tuple(spelling for spelling, _ in guarded)
+        self._guarded = PatternIndex(list(self.guarded))
+        by_folds: dict[frozenset[str], list[str]] = {}
+        for spelling, folds in guarded:
+            if folds:
+                by_folds.setdefault(folds, []).append(spelling)
+        self._guarded_folded = [(f, PatternIndex(names)) for f, names in by_folds.items()]
 
     def __repr__(self) -> str:
         return f"Matcher(forms={len(self.forms)})"
@@ -162,9 +184,18 @@ class Matcher:
         ]
         distances = None
         if use_context and any(self.forms[h.pattern].entity.contexts for h in usable):
-            # Unit distances over the spans the unguarded forms replace (context.py).
+            # Unit distances: what the unguarded forms replace, and every guarded name, each
+            # one unit (context.py).
             unguarded = [h for h in usable if not self.forms[h.pattern].entity.contexts]
-            distances = Distances(len(text), _greedy(_unglued(text, unguarded, views)))
+            names, seen_in = self._guarded_hits(mapped)
+            apart = _unglued(text, [*unguarded, *names], {**views, **seen_in})
+            distances = Distances(
+                len(text),
+                unit_spans(
+                    _greedy(_unglued(text, unguarded, views)),
+                    [(h.start, h.end) for h in apart if h.pattern == _NAME],
+                ),
+            )
         keyword_spans: dict[str, list] = {}
 
         def in_context(hit: Hit) -> bool:
@@ -231,6 +262,29 @@ class Matcher:
         hits.sort(key=lambda h: (h.start, -(h.end - h.start), h in views, h.pattern))
         return hits, views, blocked
 
+    def _guarded_hits(self, mapped: Mapped) -> tuple[list[Hit], dict[Hit, str]]:
+        """Every guarded name in the text, either spelling, by start and longest first; and for
+        those only a skeleton shows, hit → skeleton."""
+        text = mapped.text
+        found = {(h.start, h.end) for h in self._guarded.find(mapped.prepared)}
+        views: dict[Hit, str] = {}
+        for folds, index in self._guarded_folded:
+            view = skeleton(text, folds)
+            if view == text:
+                continue
+            for h in index.find(PreparedText.from_normalized(view)):
+                if (h.start, h.end) not in found:
+                    views[Hit(h.start, h.end, _NAME)] = view
+        found.update((h.start, h.end) for h in views)
+        spans = sorted(found, key=lambda s: (s[0], -s[1]))
+        return [Hit(s, e, _NAME) for s, e in spans if mapped.to_raw(s, e) is not None], views
+
+    def guarded_spans(self, mapped: Mapped) -> list[tuple[int, int]]:
+        """Raw spans of the guarded names, either spelling: what may count one unit (the
+        streaming restorer measures its windows with these)."""
+        hits, _ = self._guarded_hits(mapped)
+        return [span for h in hits if (span := mapped.to_raw(h.start, h.end)) is not None]
+
     def protected(self, raw: str) -> list[tuple[int, int]]:
         """Raw spans of the never_translate / never_reverse phrases in `raw`."""
         mapped = Mapped(raw)
@@ -274,9 +328,12 @@ class Engine:
 
     def __init__(self, lexicon: Lexicon) -> None:
         self.lexicon = lexicon
-        self.forward_matcher = Matcher(lexicon.forward, lexicon.never_translate, fold=True)
+        guarded = guarded_spellings(lexicon.forward)  # the same set in both directions (#83)
+        self.forward_matcher = Matcher(
+            lexicon.forward, lexicon.never_translate, fold=True, guarded=guarded
+        )
         self.reverse_matcher = Matcher(
-            lexicon.reverse, lexicon.never_reverse | lexicon.never_translate
+            lexicon.reverse, lexicon.never_reverse | lexicon.never_translate, guarded=guarded
         )
         self.sensitive_matcher = Matcher(lexicon.sensitive, frozenset())
 

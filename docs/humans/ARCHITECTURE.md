@@ -59,6 +59,15 @@
 3. **Restore:** reverse translate a copied answer; flag leftover fake-name pieces; on error the
    clipboard is left as it was.
 
+## Context windows
+A value with `contexts`, and a year of study, is translated only if a keyword is near it: within
+200 characters by default, 50 for a year of study. The distance must be the same before and after
+translation, so `engine/context.py` counts it in units. A character counts one. What an unguarded
+form matches counts one as a whole, and so does every guarded name, in its real or its fake
+spelling, whether or not it was translated there. A guarded name that is part of another name, or
+holds part of one, can still measure differently in the two directions; at the very edge of a
+window the fake then stays in the restored text. The streaming restorer counts the same way.
+
 ## Where veil keeps things
 | Where | What |
 |---|---|
