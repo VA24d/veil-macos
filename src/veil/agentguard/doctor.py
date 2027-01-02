@@ -132,6 +132,10 @@ def guard_checks(project: dict[str, Any]) -> list[Check]:
         checks.append(Check("ok", "shell commands run in the OS sandbox with no escape"))
     else:
         checks.append(Check("warn", "the OS sandbox is off or allows unsandboxed commands"))
+    if sandbox.get("enabled") is True and sandbox.get("failIfUnavailable") is not True:
+        checks.append(
+            Check("warn", "if the OS sandbox can't start, commands run without it: run install")
+        )
     if _table(project, "permissions").get("disableBypassPermissionsMode") == "disable":
         checks.append(Check("ok", "bypass-permissions mode is disabled"))
     else:

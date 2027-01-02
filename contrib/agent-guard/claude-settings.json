@@ -45,6 +45,7 @@
   },
   "sandbox": {
     "enabled": true,
+    "failIfUnavailable": true,
     "allowUnsandboxedCommands": false,
     "network": {
       "allowedDomains": [
@@ -56,7 +57,7 @@
     "filesystem": {
       "allowWrite": ["~/.cache/uv", "~/.local/share/uv"],
       "denyRead": [
-        "~/.ssh", "~/.gnupg", "~/.config/gh", "~/Library/Keychains",
+        "~/.ssh", "~/.gnupg", "~/.config/gh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.kube", "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.git-credentials", "~/Library/Keychains",
         "~/.config/veil", "~/.local/share/veil", "~/Library/Application Support/veil",
         "/run/user/*/veil"
       ]

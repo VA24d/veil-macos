@@ -170,6 +170,9 @@ def test_shell_commands_run_sandboxed_with_no_escape_hatch(template: dict[str, o
     assert sandbox.get("allowUnsandboxedCommands") is False, (
         "template sandbox.allowUnsandboxedCommands must be false"
     )
+    assert sandbox.get("failIfUnavailable") is True, (
+        "without it, commands run unsandboxed when the sandbox can't start"
+    )
 
 
 def test_bypass_mode_is_disabled(template: dict[str, object]):
