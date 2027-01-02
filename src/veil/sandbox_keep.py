@@ -8,21 +8,20 @@ one through `.git`, `.git/commondir`, and each submodule listed in the index. So
 appear anywhere, and in an existing one only the data is writable. A directory can be renamed as a
 whole, contents unseen, so this holds for the temporary directory too.
 
-`srt` also refuses to move or replace a directory that holds a denied path. `PIN` uses that.
-`srt/driver.mjs` adds one rule: no `.claude` entry can be created, moved or removed, at any depth.
+"Pinned" are directories that can be written to but not created, moved or removed themselves.
+Otherwise one could be replaced by another, filled before.
 """
 
 import fcntl
 import os
 import subprocess
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from veil.errors import UnsafeEnvironment, VeilError
-from veil.exitcodes import ExitCode
+from veil.errors import UnsafeEnvironment
+from veil.seatbelt import Kept, any_case, below
 
-PIN = ".veil-pin"  # never created; denying it keeps its directory where it is
 _ACTS_OUTSIDE = (
     ".mcp.json",
     ".vscode",
@@ -57,11 +56,6 @@ class Repo:
     kept: tuple[Path, ...] = ()  # core.hooksPath, and every config file it reads
 
 
-def any_case(name: str) -> str:
-    """A pattern for `name` in any letter case: git finds `.GIT` on a Mac's disk as well."""
-    return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in name)
-
-
 def real_path(path: Path) -> Path:
     """Without links, and spelled as on the disk: a Mac finds `.SSH` for `.ssh`, but rules and
     comparisons go by the exact name. What doesn't exist yet stays as it is written."""
@@ -81,15 +75,6 @@ def real_path(path: Path) -> Path:
             os.close(fd)
         return Path(os.fsdecode(spelled.partition(b"\0")[0])) / path.relative_to(existing)
     return path
-
-
-def check_root(root: Path) -> None:
-    """`srt` reads these characters as a pattern, and a rule for the directory would miss it."""
-    if any(c in str(root) for c in "*?[]"):
-        raise VeilError(
-            "a directory with *, ?, [ or ] in its name can't be used with the sandbox",
-            exit_code=ExitCode.USAGE,
-        )
 
 
 def find_repo(project: Path, git: str | None, env: Mapping[str, str]) -> Repo | None:
@@ -159,6 +144,48 @@ def _config_files(top: Path, ask: Callable, home: Path) -> list[Path]:
     return files
 
 
+# Settings of the user that are useful inside and harmless: no programs, no addresses, no sign-ins.
+_HARMLESS = (
+    "user.name",
+    "user.email",
+    "init.defaultbranch",
+    "core.autocrlf",
+    "core.precomposeunicode",
+    "core.quotepath",
+    "pull.rebase",
+    "pull.ff",
+    "push.default",
+    "merge.conflictstyle",
+    "diff.algorithm",
+    "rebase.autosquash",
+    "rebase.autostash",
+)
+
+
+def harmless_settings(git: str | None, env: Mapping[str, str]) -> str:
+    """The user's own git settings as a file for the sandbox, which can't read the real one."""
+    lines = ["[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n"]
+    for name in _HARMLESS if git is not None else ():
+        try:
+            done = subprocess.run(  # noqa: S603 - fixed arguments
+                [git, "config", "--global", "--includes", "--get", name],
+                cwd="/",
+                env=dict(env),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
+            continue
+        value = done.stdout.removesuffix("\n")
+        if done.returncode == 0 and value and value.isprintable():
+            section, key = name.split(".")
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'[{section}]\n\t{key} = "{escaped}"\n')
+    return "".join(lines)
+
+
 def links_in(root: Path) -> list[Path]:
     """Where links lead that lie in the protected places at the top of `root`. Skills are often
     links to another directory of the project."""
@@ -174,9 +201,9 @@ def links_in(root: Path) -> list[Path]:
             seen.add(target)
             if target != place:
                 found.append(target)
-            for directory, below, files in os.walk(target):
+            for directory, directories, files in os.walk(target):
                 here = Path(directory)
-                waiting += [here / n for n in (*below, *files) if (here / n).is_symlink()]
+                waiting += [here / n for n in (*directories, *files) if (here / n).is_symlink()]
     return found
 
 
@@ -189,47 +216,60 @@ def writable_git(repo: Repo | None, project: Path) -> list[Path]:
     return [] if repo.common.is_relative_to(project) else [repo.common]
 
 
-def denied(
+def kept(
     roots: Sequence[Path],
     repo: Repo | None,
     *,
-    kept: Sequence[Path] = (),
+    also: Sequence[Path] = (),
     repos_in: Path | None = None,
-) -> list[str]:
-    """The `denyWrite` rules for these writable directories. `kept` are more paths that have to stay
-    as they are. In `repos_in`, commands may create repositories."""
-    out: list[str] = []
+) -> Kept:
+    """What can't change in these writable directories. `also` are more such paths. In `repos_in`,
+    commands may create repositories."""
+    acts = "|".join(map(any_case, _ACTS_OUTSIDE))
+    git = any_case(".git")
+    paths: list[Path] = []
+    patterns: list[str] = []
+    pinned: list[Path] = list(roots)
     for root in roots:
-        check_root(root)
-        out.append(str(root / PIN))
-        out += [f"{root}/**/{any_case(name)}" for name in _ACTS_OUTSIDE]
+        start = below(root)
+        patterns.append(f"{start}(.*/)?({acts})(/|$)")
         if root == repos_in:
             continue
         # Everything in a repository further down, and what acts in the one at the top.
-        out.append(f"{root}/*/**/{any_case('.git')}")
+        patterns.append(f"{start}.+/{git}(/|$)")
         top = root / ".git"
         if top.is_dir():
-            out += _acting(top)
+            patterns.append(_acting(top, _GIT_ACTS))
+            pinned.append(top)
         else:  # none yet, or a file that points at the real one
-            out.append(f"{root}/{any_case('.git')}")
+            patterns.append(f"{start}{git}(/|$)")
+    opened = list(roots)
     if repo is not None:
-        check_root(repo.common)
-        out += _acting(repo.common)
-        if repo.git_dir != repo.common:
-            out = [rule for rule in out if rule != f"{repo.common}/{any_case('worktrees')}"]
-            out += [f"{repo.git_dir}/{any_case(name)}" for name in _WORKTREE_ACTS]
-            out.append(str(repo.git_dir / PIN))
-    opened = [*roots, *([repo.git_dir, repo.common] if repo is not None else [])]
-    for path in (*kept, *(repo.kept if repo is not None else ())):
+        linked = repo.git_dir != repo.common
+        shared = [name for name in _GIT_ACTS if not (linked and name == "worktrees")]
+        patterns.append(_acting(repo.common, shared))
+        if linked:
+            patterns.append(_acting(repo.git_dir, _WORKTREE_ACTS))
+        pinned += [repo.git_dir, repo.common]
+        opened += [repo.git_dir, repo.common]
+    for path in (*also, *(repo.kept if repo is not None else ())):
         if any(root.is_relative_to(path) for root in roots):
             raise UnsafeEnvironment(
                 "git's settings name a directory as hooks that must be writable"
             )
-        if any(path.is_relative_to(d) for d in opened):
-            check_root(path)
-            out.append(str(path))
-    return list(dict.fromkeys(out))
+        inside = [d for d in opened if path.is_relative_to(d)]
+        if inside:
+            paths.append(path)
+            # Nor can a directory above it be moved away and replaced.
+            pinned += [p for p in path.parents if any(p.is_relative_to(d) for d in inside)]
+    # A whole directory could be moved to one of these places, already filled.
+    entries = tuple(f"{below(root)}(.*/)?{any_case('.claude')}$" for root in roots)
+    return Kept(_once(paths), _once(patterns), _once(pinned), entries)
 
 
-def _acting(git_dir: Path) -> list[str]:
-    return [str(git_dir / PIN), *(f"{git_dir}/{any_case(name)}" for name in _GIT_ACTS)]
+def _once(items: Iterable) -> tuple:
+    return tuple(dict.fromkeys(items))
+
+
+def _acting(git_dir: Path, names: Sequence[str]) -> str:
+    return f"{below(git_dir)}({'|'.join(map(any_case, names))})(/|$)"

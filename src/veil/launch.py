@@ -54,10 +54,10 @@ def run(
             credential = _offer_sign_in(config, identity, plan)
         port = listener.getsockname()[1]
         token = secrets.token_urlsafe(32)
-        env = environment(plan.where, os.environ, port=port, token=token, credential=credential)
-        wanted = plan.rules(port, sign_in=credential is None)
+        env = environment(os.environ, port=port, token=token, credential=credential)
+        hosts = (*(() if credential is not None else sandbox.LOGIN_HOSTS), *plan.hosts)
         if only_check:
-            return sandbox.check(plan, wanted, env)
+            return sandbox.start(plan, (), env, hosts=hosts, port=port, only_check=True)
         if credential is not None:
             _skip_first_questions(plan.where, credential)
         with _log(plan.where.base / LOG) as log:
@@ -71,20 +71,17 @@ def run(
                 credential=credential.header if credential else None,
                 sealed=True,
             )
-            _say(credential)
-            session = terminal.Session(
-                lambda name: plan.command(wanted, plan.claude(arguments), name),
-                plan.outside(env),
-                cwd=plan.where.project,
-                umask=umask,
-            )
             listener.listen()  # requests wait until the proxy is up
-            session.start()  # before the proxy's thread: it starts a process
-            with _serving(app, listener, session) as failed:
-                code = session.wait()
-            if failed:
-                raise VeilError("the proxy stopped; nothing was sent without it")
-            return code
+            return sandbox.start(
+                plan,
+                arguments,
+                env,
+                hosts=hosts,
+                port=port,
+                umask=umask,
+                say=lambda: _say(credential),
+                beside=lambda session: _serving(app, listener, session),
+            )
 
 
 def _say(credential: signin.Credential | None) -> None:
@@ -96,20 +93,20 @@ def _say(credential: signin.Credential | None) -> None:
 
 
 def environment(
-    where: sandbox.Box,
     env: Mapping[str, str],
     *,
     port: int,
     token: str,
     credential: signin.Credential | None,
 ) -> dict[str, str]:
-    """What Claude Code gets: the way to the proxy, and a placeholder for the sign-in."""
+    """What Claude Code gets: the way to the proxy, and a placeholder for the sign-in.
+    `sandbox.environment` then drops everything that isn't on its list."""
     inside = {k: v for k, v in env.items() if k not in _OUTSIDE}
     inside["ANTHROPIC_BASE_URL"] = f"http://{HOST}:{port}"
     inside[command.CUSTOM_HEADERS] = command.headers_with(env, token)
     if credential is not None:
         inside[credential.variable] = signin.PLACEHOLDER
-    return sandbox.environment(where, inside)
+    return inside
 
 
 def _offer_sign_in(
@@ -169,8 +166,8 @@ def _log(path: Path) -> Iterator[Callable[[str], None]]:
 
 
 @contextlib.contextmanager
-def _serving(app, listener, session: terminal.Session) -> Iterator[list[bool]]:
-    """Serve in a thread. The list is not empty afterwards if the proxy ended before its time."""
+def _serving(app, listener, session: terminal.Session) -> Iterator[None]:
+    """Serve in a thread. An error if the proxy ends before its time."""
     import uvicorn
 
     server = uvicorn.Server(command.server_config(app, timeout_graceful_shutdown=1))
@@ -186,7 +183,9 @@ def _serving(app, listener, session: terminal.Session) -> Iterator[list[bool]]:
     thread = threading.Thread(target=serve, name="veil-proxy")
     thread.start()
     try:
-        yield failed
+        yield
     finally:
         server.should_exit = True
         thread.join()
+    if failed:
+        raise VeilError("the proxy stopped; nothing was sent without it")

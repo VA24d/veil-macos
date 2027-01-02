@@ -96,9 +96,9 @@ cd your-project
 veil claude
 ```
 
-Claude Code works on your real files; the API sees the persona. It also runs in a sandbox that can
-read and change this project only. The first time, you need Node.js 22.12 or later, and veil asks
-to install the sandbox and to sign you in.
+Claude Code works on your real files; the API sees the persona. It also runs in a sandbox: neither
+Claude Code nor any shell command it runs can read your files outside this project. The sandbox is
+part of macOS, so there is nothing to install. The first time, veil asks you to sign in.
 
 Details and limits: [`docs/sandbox.md`](docs/sandbox.md). For the proxy on its own, see
 [`docs/proxy.md`](docs/proxy.md).

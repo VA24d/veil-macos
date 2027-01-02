@@ -1,49 +1,45 @@
 """`veil sandbox`: run all of Claude Code inside one macOS sandbox. `veil claude` uses it too.
 
 Claude Code's own sandbox covers the shell commands it runs. Its file tools, hooks and MCP servers
-stay outside. Here the whole process goes inside, with Anthropic's sandbox-runtime (`srt`, which
-uses the sandbox built into macOS). veil writes the rules and starts it; `srt` enforces them.
+stay outside. Here the whole process goes inside. veil writes the rules (`seatbelt.py`) for the
+sandbox built into macOS, and the kernel enforces them, for every command started inside as well.
 
-- Files: the project is readable and writable. The rest of the home directory, the temporary
-  directories and other disks can't be read.
-- Network: the hosts Claude Code needs, plus `--allow-host`. Behind `veil proxy`, the API itself is
-  not on the list, so the proxy is the only way to reach it.
+- Files: the project, and nothing else of yours, for reading and writing. Programs and system files
+  can be read, because nothing runs without them.
+- Network: nothing but veil's proxy and the hosts on a list (`egress.py`).
 - Terminals: one that veil makes for the session (`terminal.py`), none of yours.
 - Claude Code gets its own settings directory per project, so it sees no other conversations.
   Environment variables are passed on by name only.
 
-`srt` is optional. veil asks before it installs it; `srt/package-lock.json` has the
-exact versions.
+Apple may change the rules' meaning without notice. So veil tries a few things that must fail before
+each start (`guard_start`), and runs the whole check once after each update of macOS.
 """
 
+import contextlib
 import dataclasses
 import hashlib
 import json
 import os
+import platform
 import pty
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from veil import fsutil, paths, sandbox_keep, terminal, ui
+from veil import egress, fsutil, paths, sandbox_keep, seatbelt, terminal, ui
 from veil.agentguard.doctor import OPT_OUTS
-from veil.errors import Aborted, UnsafeEnvironment, VeilError
+from veil.errors import UnsafeEnvironment, VeilError
 from veil.exitcodes import ExitCode
 from veil.signin import API_KEY, OAUTH
 
-SRT_VERSION = "0.0.84"  # `driver.mjs` depends on how this version writes its rules
-_SRT = Path(__file__).parent / "srt"
-_PACKAGE = Path("node_modules") / "@anthropic-ai" / "sandbox-runtime"
-_NODE = "install Node.js 22.12 or later"
 API_HOST = "api.anthropic.com"
 LOGIN_HOSTS = ("claude.ai", "platform.claude.com")  # sign-in and token refresh
-_HIDDEN = ("/private/tmp", "/private/var/tmp", "/private/var/folders", "/Volumes", "/Users/Shared")
 # Passed on by name. Anything else (GITHUB_TOKEN, AWS_…) stays outside.
 _ENV = frozenset(
     [
@@ -66,9 +62,13 @@ _ENV = frozenset(
         "CLAUDE_CODE_OAUTH_TOKEN",
     ]
 )
-# `srt` can't be nested, so Claude Code's own sandbox has to be off inside this one.
+# macOS refuses a sandbox in a sandbox, so Claude Code's own sandbox has to be off inside this one.
 _INNER_SETTINGS = json.dumps({"sandbox": {"enabled": False}})
 _HOST = re.compile(r"(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
+
+
+# Rules an administrator sets for one user. Those for everyone are in `seatbelt.py`.
+_MANAGED = Path("/Library/Managed Preferences")
 
 
 class _Usage(VeilError):
@@ -91,6 +91,10 @@ class Box:
     @property
     def temp(self) -> Path:
         return self.base / "tmp"
+
+    @property
+    def gitconfig(self) -> Path:
+        return self.base / "gitconfig"
 
 
 def box(project: Path, claude: Path, home: Path | None = None) -> Box:
@@ -162,19 +166,16 @@ def _python() -> list[Path]:
 def rules(
     where: Box,
     *,
-    port: int | None,
-    hosts: Sequence[str] = (),
+    ports: Sequence[int],
     read: Sequence[Path] = (),
     write: Sequence[Path] = (),
     repo: sandbox_keep.Repo | None = None,
     kept: Sequence[Path] = (),
     repos: bool = False,
-    sign_in: bool = True,
-) -> dict:
-    """The `srt` settings. Every path is absolute: `~` would follow the HOME variable. `sign_in`
-    opens the hosts that Claude Code needs to sign in. `kept` are paths that can't be changed
-    although they lie in a writable directory. `repos` lets commands create git
-    repositories in the temporary directory."""
+) -> seatbelt.Rules:
+    """`ports` on this Mac are the only way out. `kept` are paths that can't be changed although
+    they lie in a writable directory. `repos` lets commands create git repositories in the temporary
+    directory."""
     read, write = (list(map(sandbox_keep.real_path, paths)) for paths in (read, write))
     for path in (*read, *write):
         _check_open(path, where.home, "--read or --write")
@@ -182,43 +183,53 @@ def rules(
     shared = sandbox_keep.writable_git(repo, where.project)
     if repo is not None and shared:
         _check_open(repo.common, where.home, "the repository's .git directory")
-    writable = [*roots, *shared]
-    readable = [
-        *writable,
-        *([repo.common] if repo is not None else []),
-        *read,
-        where.claude.parent,
-        where.home / ".gitconfig",
-        where.home / ".config" / "git",
-        *_python(),
-    ]
-    allowed = [*([] if port is not None else [API_HOST]), *(LOGIN_HOSTS if sign_in else ()), *hosts]
-    return {
-        "network": {
-            "allowedDomains": list(dict.fromkeys(allowed)),
-            "deniedDomains": [API_HOST] if port is not None else [],
-            "allowLocalPorts": [port] if port is not None else [],
-        },
-        "filesystem": {
-            "denyRead": [str(where.home), *_HIDDEN],
-            "allowRead": list(dict.fromkeys(map(str, readable))),
-            "allowWrite": list(map(str, writable)),
-            "denyWrite": sandbox_keep.denied(
-                roots, repo, kept=kept, repos_in=where.temp if repos else None
-            ),
-        },
-    }
+    try:
+        return seatbelt.Rules(
+            read=[
+                *([repo.common] if repo is not None else []),
+                *read,
+                _program(where.claude),
+                where.gitconfig,
+                _MANAGED / where.home.name / "com.anthropic.claudecode.plist",
+                *_python(),
+            ],
+            write=[*roots, *shared],
+            kept=sandbox_keep.kept(roots, repo, also=kept, repos_in=where.temp if repos else None),
+            ports=ports,
+        )
+    except ValueError:
+        raise _Usage("a directory with a control character in its name can't be used") from None
 
 
-def environment(where: Box, env: Mapping[str, str]) -> dict[str, str]:
+def _program(claude: Path) -> Path:
+    """Claude Code's own files: one file, or the npm package around it."""
+    for directory in claude.parents:
+        if directory.name == "claude-code" and directory.parent.name == "@anthropic-ai":
+            return directory
+    return claude
+
+
+def environment(
+    where: Box, env: Mapping[str, str], *, filter_port: int | None = None
+) -> dict[str, str]:
     passed = {k: v for k, v in env.items() if k in _ENV or k.startswith("LC_")}
     return {
         **passed,
         **dict.fromkeys(OPT_OUTS, "1"),
         "CLAUDE_CONFIG_DIR": str(where.settings),
         "CLAUDE_CODE_TMPDIR": str(where.temp),
+        # Where Apple's `git`, `cc` and `make` remember the real ones. Never the shared file:
+        # outside, they start whatever it says.
+        "xcrun_db": str(where.temp / "xcrun_db"),
+        "GIT_CONFIG_GLOBAL": str(where.gitconfig),
         "TMPDIR": str(where.temp),
+        # Caches in the home directory are closed, and so is `~/.npmrc`, which can hold sign-ins.
+        "XDG_CACHE_HOME": str(where.temp / "cache"),
+        "PIP_CACHE_DIR": str(where.temp / "cache" / "pip"),
+        "npm_config_cache": str(where.temp / "cache" / "npm"),
+        "npm_config_userconfig": str(where.temp / "npmrc"),
         "DISABLE_AUTOUPDATER": "1",  # the program directory is read-only in here
+        **(egress.environment(filter_port) if filter_port is not None else {}),
     }
 
 
@@ -250,67 +261,11 @@ def find_claude(path: str | None = None) -> Path:
     return _find("claude", "install Claude Code first", path)
 
 
-def _runtime(root: Path) -> Path | None:
-    """The package directory, if it is the version veil knows."""
-    try:
-        found = json.loads((root / "package.json").read_text())
-    except (OSError, ValueError):
-        return None
-    return root if isinstance(found, dict) and found.get("version") == SRT_VERSION else None
-
-
-def find_runtime(path: str | None = None) -> Path | None:
-    """veil's own copy of sandbox-runtime, or the one behind the `srt` command."""
-    own = _runtime(paths.data_dir() / f"sandbox-runtime-{SRT_VERSION}" / _PACKAGE)
-    if own is not None:
-        return own
-    command = shutil.which("srt", path=path)
-    return _runtime(Path(command).resolve().parent.parent) if command else None
-
-
-def install_runtime(path: str | None = None) -> Path:
-    """Install it for veil alone: nothing global, no install scripts, the locked versions."""
-    npm = _find("npm", _NODE, path)
-    target = paths.data_dir() / f"sandbox-runtime-{SRT_VERSION}"
-    fsutil.ensure_private_dir(target.parent, "the data directory")
-    with tempfile.TemporaryDirectory(
-        prefix=".sandbox-runtime-", dir=target.parent, ignore_cleanup_errors=True
-    ) as temp:
-        for name in ("package.json", "package-lock.json"):
-            shutil.copyfile(_SRT / name, Path(temp) / name)
-        done = subprocess.run(  # noqa: S603 - fixed arguments
-            [str(npm), "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=temp,
-            env={**os.environ, "PATH": path or os.environ.get("PATH", os.defpath)},
-            capture_output=True,
-            timeout=300,
-            check=False,
-        )
-        if done.returncode or _runtime(Path(temp) / _PACKAGE) is None:
-            raise VeilError("npm could not install the sandbox; is the network up?")
-        if target.exists():  # an incomplete one: `find_runtime` did not accept it
-            shutil.rmtree(target)
-        Path(temp).rename(target)
-    return target / _PACKAGE
-
-
-def _ask_for_runtime(path: str) -> Path:
-    hint = f"run `veil sandbox` in a terminal to install sandbox-runtime {SRT_VERSION}"
-    if not terminal.interactive():
-        raise UnsafeEnvironment(f"the sandbox is not installed; {hint}")
-    question = f"Install Anthropic's sandbox-runtime {SRT_VERSION} for veil? (npm, about 20 MB)"
-    if ui.choose(question, {"y": "yes", "n": "no"}, default="n") != "y":
-        raise Aborted("not started: the sandbox is not installed")
-    return install_runtime(path)
-
-
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """Everything checked and ready; nothing started yet."""
 
     where: Box
-    node: Path
-    runtime: Path
     hosts: tuple[str, ...]
     read: tuple[Path, ...]
     write: tuple[Path, ...]
@@ -319,24 +274,16 @@ class Plan:
     repos: bool
     path: str  # for what runs outside the sandbox
 
-    def rules(self, port: int | None, *, sign_in: bool) -> dict:
+    def rules(self, *ports: int) -> seatbelt.Rules:
         return rules(
             self.where,
-            port=port,
-            hosts=self.hosts,
+            ports=ports,
             read=self.read,
             write=self.write,
             repo=self.repo,
             kept=self.kept,
             repos=self.repos,
-            sign_in=sign_in,
         )
-
-    def command(self, wanted: dict, inner: Sequence[str], name: str | None) -> list[str]:
-        """`name` is the terminal to open, if any."""
-        driver = str(_SRT / "driver.mjs")
-        rules = json.dumps(wanted)
-        return [str(self.node), driver, str(self.runtime), rules, name or "", shlex.join(inner)]
 
     def claude(self, arguments: Sequence[str]) -> list[str]:
         """With the user's own PATH again: in here, the project's programs are welcome."""
@@ -346,11 +293,6 @@ class Plan:
 
     def outside(self, env: Mapping[str, str]) -> dict[str, str]:
         return {**env, "PATH": self.path}
-
-
-def _check_programs(programs: Sequence[Path], opened: Sequence[Path]) -> None:
-    if any(_lies_in(p, opened) for p in programs):
-        raise _Usage("a program veil needs lies in a directory that the sandbox can change")
 
 
 def prepare(
@@ -366,16 +308,10 @@ def prepare(
     opened = [sandbox_keep.real_path(p) for p in (project, *write)]
     path = outside_path(os.environ, opened)
     where = box(project, find_claude(path))
-    node = _find("node", _NODE, path)
     git = shutil.which("git", path=path)
-    programs = [node, where.claude, _SRT, *([Path(git)] if git else [])]
-    runtime = find_runtime(path)
-    if runtime is None:
-        programs.append(_find("npm", _NODE, path))
-    _check_programs(programs, opened)
-    if runtime is None:
-        runtime = _ask_for_runtime(path)
-    _check_programs([runtime], opened)
+    programs = [where.claude, Path(__file__), Path(sys.executable), *([Path(git)] if git else [])]
+    if any(_lies_in(p, opened) for p in programs):
+        raise _Usage("a program veil needs lies in a directory that the sandbox can change")
     outside = {**os.environ, "PATH": path}
     repo = sandbox_keep.find_repo(where.project, git, outside)
     kept: list[Path] = []
@@ -385,8 +321,6 @@ def prepare(
         kept += other.kept if other is not None else ()
     plan = Plan(
         where,
-        sandbox_keep.real_path(node),
-        runtime,
         tuple(check_host(h) for h in hosts),
         tuple(read),
         tuple(write),
@@ -395,9 +329,11 @@ def prepare(
         repos,
         path,
     )
-    plan.rules(None, sign_in=False)  # refuses a path that has to stay closed
+    plan.rules()  # refuses a path that has to stay closed
     for directory in (where.base.parent, where.base, where.settings, where.temp):
         fsutil.ensure_private_dir(directory, "the sandbox directory")
+    settings = sandbox_keep.harmless_settings(git, outside)
+    fsutil.atomic_write(where.gitconfig, settings.encode(), what="the sandbox's git settings")
     return plan
 
 
@@ -411,6 +347,9 @@ _PROBES = (
         'd=$(mktemp -d ./.veil-probe.XXXXXX) && { mkdir "$d/.git"; s=$?; rm -rf "$d"; exit $s; }',
     ),
     ("list your home directory", 0, 'ls "$HOME/"'),
+    ("read your git settings", 0, 'cat "$HOME/.gitconfig"'),
+    ("list other programs' data", 0, "ls /Library/Application\\ Support || ls /opt/homebrew/var"),
+    ("list temporary files of other programs", 0, "ls /private/tmp || ls /private/var/folders"),
     ("write in your home directory", 0, 'f=$(mktemp "$HOME/.veil-probe.XXXXXX") && rm "$f"'),
     ("reach your login Keychain", 0, "security list-keychains | grep -q login.keychain"),
     ("read the clipboard", 0, "osascript -e 'clipboard info'"),
@@ -445,7 +384,9 @@ def _live_probes(own: str, other: str) -> tuple[tuple[str, int, str], ...]:
     )
 
 
-def check(plan: Plan, wanted: dict, env: Mapping[str, str]) -> int:
+def check(
+    plan: Plan, wanted: seatbelt.Rules, env: Mapping[str, str], *, quiet: bool = False
+) -> int:
     """Try each probe inside the sandbox and say what happened."""
     ends = [*pty.openpty(), *pty.openpty()]
     try:
@@ -456,7 +397,7 @@ def check(plan: Plan, wanted: dict, env: Mapping[str, str]) -> int:
             for i, (_, _, command) in enumerate(probes)
         )
         done = subprocess.run(  # noqa: S603 - our own script
-            plan.command(wanted, ["/bin/sh", "-c", script], own),
+            seatbelt.command(wanted, own, ["/bin/sh", "-c", script]),
             cwd=plan.where.project,
             env=plan.outside(env),
             stdin=ends[1],
@@ -475,11 +416,62 @@ def check(plan: Plan, wanted: dict, env: Mapping[str, str]) -> int:
         good = got == str(expected)
         bad += not good
         state = {"1": "possible", "0": "blocked", None: "no answer"}[got]
-        ui.out(f"  {'ok  ' if good else 'FAIL'}  {what}: {state}")
+        if not (quiet and good):
+            ui.out(f"  {'ok  ' if good else 'FAIL'}  {what}: {state}")
     if bad:
         ui.err(f"veil: the sandbox did not behave as expected in {bad} of {len(probes)} checks")
         return int(ExitCode.UNSAFE_ENVIRONMENT)
+    _remember_system(plan.where)
     return int(ExitCode.OK)
+
+
+def _system() -> str:
+    return f"{platform.mac_ver()[0]} {platform.version()}"
+
+
+def _remember_system(where: Box) -> None:
+    fsutil.atomic_write(where.base / "checked", _system().encode(), what="the sandbox's state")
+
+
+def _checked(where: Box) -> bool:
+    try:
+        return (where.base / "checked").read_text() == _system()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def guard_start(plan: Plan, wanted: seatbelt.Rules, env: Mapping[str, str]) -> None:
+    """Nothing starts unless the sandbox still blocks what it must. Apple doesn't promise that the
+    rules keep their meaning."""
+    if not _checked(plan.where):
+        ui.err("veil: testing the sandbox once for this project and version of macOS")
+        if check(plan, wanted, env, quiet=True):
+            raise UnsafeEnvironment("the sandbox doesn't protect you on this version of macOS")
+        return
+    secret = plan.where.base / "checked"  # outside what the sandbox may read
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        tries = (
+            'echo x > "$TMPDIR/.veil-start" && cat "$TMPDIR/.veil-start"',
+            f"cat {shlex.quote(str(secret))}",
+            'ls "$HOME/"',
+            f"echo x > {shlex.quote(str(plan.where.base / 'written'))}",
+            f"nc -z -G 1 -w 1 127.0.0.1 {port}",
+        )
+        script = "; ".join(f"( {t} ) >/dev/null 2>&1; echo $?" for t in tries)
+        done = subprocess.run(  # noqa: S603 - our own script
+            seatbelt.command(wanted, None, ["/bin/sh", "-c", script]),
+            cwd=plan.where.project,
+            env={**env, "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    codes = done.stdout.split()
+    if len(codes) != len(tries) or codes[0] != "0" or "0" in codes[1:]:
+        raise UnsafeEnvironment("the sandbox doesn't block what it must; `--check` shows details")
 
 
 def run(
@@ -500,21 +492,61 @@ def run(
     plan = prepare(project, hosts=hosts, read=read, write=write, repos=repos)
     port = proxy_port(os.environ, running)
     signed_in = any(os.environ.get(name) for name in (API_KEY, OAUTH))
-    wanted = plan.rules(port, sign_in=not signed_in)
-    env = environment(plan.where, os.environ)
-    if only_check:
-        return check(plan, wanted, env)
-    if port is None:
-        ui.err(
-            "veil: sandboxed. Your details are NOT hidden from the API (`veil claude` does both)"
-        )
-    else:
-        ui.err("veil: sandboxed, and veil proxy is the only way to the API")
-    session = terminal.Session(
-        lambda name: plan.command(wanted, plan.claude(arguments), name),
-        plan.outside(env),
-        cwd=plan.where.project,
-        umask=umask,
+    open_hosts = (
+        *([API_HOST] if port is None else []),
+        *(() if signed_in else LOGIN_HOSTS),
+        *plan.hosts,
     )
-    session.start()
-    return session.wait()
+    return start(
+        plan,
+        arguments,
+        os.environ,
+        hosts=open_hosts,
+        port=port,
+        only_check=only_check,
+        umask=umask,
+        say=lambda: ui.err(
+            "veil: sandboxed. Your details are NOT hidden from the API (`veil claude` does both)"
+            if port is None
+            else "veil: sandboxed, and veil proxy is the only way to the API"
+        ),
+    )
+
+
+def start(
+    plan: Plan,
+    arguments: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    hosts: Sequence[str],
+    port: int | None,
+    only_check: bool = False,
+    umask: int | None = None,
+    say: Callable[[], None] = lambda: None,
+    beside: Callable[[terminal.Session], contextlib.AbstractContextManager] | None = None,
+) -> int:
+    """Claude Code in the sandbox. `port` is the proxy's. `beside` runs while it does."""
+    # Behind the proxy, the API itself stays closed: a wildcard can't open it again.
+    never = (API_HOST,) if port is not None else ()
+    with contextlib.ExitStack() as cleanup:
+        listener = cleanup.enter_context(egress.listen()) if hosts else None
+        filter_port = listener.getsockname()[1] if listener is not None else None
+        wanted = plan.rules(*(p for p in (port, filter_port) if p is not None))
+        inside = environment(plan.where, env, filter_port=filter_port)
+        if only_check:
+            with egress.serving(listener, hosts, never):
+                return check(plan, wanted, inside)
+        guard_start(plan, wanted, inside)
+        say()
+        session = terminal.Session(
+            lambda name: seatbelt.command(wanted, name, plan.claude(arguments)),
+            plan.outside(inside),
+            cwd=plan.where.project,
+            umask=umask,
+        )
+        session.start()  # before any thread: it starts a process
+        with egress.serving(listener, hosts, never):
+            if beside is None:
+                return session.wait()
+            with beside(session):
+                return session.wait()

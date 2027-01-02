@@ -16,7 +16,7 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
   a program in `node_modules/.bin` that veil itself would start. All of these are closed now.
   `git init` needs `--allow-repos` and works in the temporary directory only.
 - `veil sandbox`: a command could read the environment variables of your other programs, API keys
-  included. `srt` leaves this open; veil now adds a rule.
+  included. This is closed now.
 - `veil sandbox`: output could set your clipboard through the terminal (OSC 52). Such sequences are
   taken out.
 - Proxy: a request target with `%`, `.` or `..` in its path is refused. With an old Starlette it could
@@ -69,12 +69,14 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 - `veil claude` (macOS): one command that starts the proxy, the sandbox and Claude Code. With a
   sign-in (`--sign-in`, kept encrypted for all projects, or `ANTHROPIC_API_KEY` or
   `CLAUDE_CODE_OAUTH_TOKEN` from the shell), the token stays outside the sandbox and the proxy is
-  the only address Claude Code can reach, apart from `--allow-host`. veil asks before it installs
-  the sandbox. See `docs/sandbox.md`.
+  the only address Claude Code can reach, apart from `--allow-host`. See `docs/sandbox.md`.
 - `veil sandbox` (macOS): runs all of Claude Code in one sandbox that can read and change only the
   project and reach only the hosts it needs; behind `veil proxy`, the proxy is the only way to the
-  API. `veil sandbox --check` tries to get out and shows what was blocked. Needs Anthropic's
-  sandbox-runtime, which is optional. See `docs/sandbox.md`.
+  API. `veil sandbox --check` tries to get out and shows what was blocked. See `docs/sandbox.md`.
+- The sandbox uses veil's own rules for the one built into macOS. Anthropic's sandbox-runtime, Node.js
+  and `npm` are no longer needed. Only the project, system programs and developer tools can be read;
+  anything else on the Mac looks as if it didn't exist. veil tests the sandbox before each start, and
+  in full after a macOS update.
 - `veil agent-guard install`: Claude Code refuses to start when its sandbox can't
   (`failIfUnavailable`), and sandboxed commands can't read the sign-ins of AWS, Azure, Google Cloud,
   Kubernetes, Docker, npm and git. Run `install` again to get this.

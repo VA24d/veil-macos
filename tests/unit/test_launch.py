@@ -36,7 +36,8 @@ def test_claude_code_gets_a_placeholder_and_never_the_secret(where, variable):
         "GITHUB_TOKEN": SECRET,
     }
     credential = signin.Credential(variable, SECRET) if variable else None
-    env = launch.environment(where, outside, port=4321, token=TOKEN, credential=credential)
+    inside = launch.environment(outside, port=4321, token=TOKEN, credential=credential)
+    env = sandbox.environment(where, inside)
     assert SECRET not in "".join(env.values())
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:4321"
     assert env[command.CUSTOM_HEADERS] == f"x-team: blue\nx-veil-token: {TOKEN}"
@@ -94,18 +95,21 @@ def test_a_proxy_that_dies_early_stops_the_session(monkeypatch, error):
 
     _fake_server(monkeypatch, die)
     stopped = threading.Event()
-    with launch._serving(object(), object(), SimpleNamespace(stop=stopped.set)) as failed:
+    session = SimpleNamespace(stop=stopped.set)
+    with (
+        pytest.raises(VeilError, match="nothing was sent"),
+        launch._serving(object(), object(), session),
+    ):
         assert stopped.wait(5)
-    assert failed
 
 
 def test_a_proxy_ended_with_the_session_is_no_failure(monkeypatch):
     _fake_server(monkeypatch, lambda server: server.stopping.wait(5))
     stops = []
     session = SimpleNamespace(stop=lambda: stops.append(1))
-    with launch._serving(object(), object(), session) as failed:
+    with launch._serving(object(), object(), session):
         pass
-    assert (failed, stops) == ([], [])
+    assert stops == []
 
 
 @pytest.mark.parametrize("variable", [signin.API_KEY, signin.OAUTH])

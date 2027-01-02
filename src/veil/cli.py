@@ -131,8 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
                 "claude",
                 "start Claude Code with your details hidden, in a sandbox (one command)",
                 "Start the proxy, the sandbox and Claude Code together. Your details are replaced "
-                "in everything Claude Code sends. It can read and change this project only. Put "
-                "Claude Code's own arguments after --.",
+                "in everything Claude Code sends. Of your files, it can read only this project. "
+                "Put Claude Code's own arguments after --.",
             ),
             (
                 "sandbox",

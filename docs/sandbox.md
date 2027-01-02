@@ -17,20 +17,16 @@ file tools, hooks and MCP servers run outside it, with your full access.
 You need:
 
 - your persona imported (`veil persona import`, see the [Mac guide](../README.macos.md#install-and-set-up));
-- Claude Code;
-- Node.js 22.12 or later, with `npm`.
+- Claude Code.
 
-veil then asks two things:
+There is nothing to install for the sandbox. veil writes the rules and macOS enforces them
+([how](#how-the-sandbox-works)).
 
-1. To install the sandbox. This is Anthropic's
-   [sandbox-runtime](https://github.com/anthropics/sandbox-runtime) (`srt`, a beta), version
-   0.0.84, about 20 MB. `npm` puts it in veil's data directory. If you say no, nothing starts. If
-   you already have that version as the `srt` command, veil uses it and doesn't ask.
-2. To sign in to Claude. Say yes and your browser opens. This runs `claude setup-token`, which
-   makes a token that lasts a year. You may have to paste the token it shows. veil keeps it
-   encrypted and uses it for all your projects.
+veil then asks you to sign in to Claude. Say yes and your browser opens. This runs
+`claude setup-token`, which makes a token that lasts a year. You may have to paste the token it
+shows. veil keeps it encrypted and uses it for all your projects.
 
-Both questions need a terminal. Run `veil claude` by hand once before you use it in a script.
+The question needs a terminal. Run `veil claude` by hand once before you use it in a script.
 
 ## Everyday use
 
@@ -40,7 +36,7 @@ veil claude --project ~/code/app   # another directory than this one
 veil claude --check                # tries to get out, shows what was blocked, and stops
 ```
 
-`--check` needs the persona and the sandbox, but no sign-in. It doesn't start Claude Code.
+`--check` needs the persona, but no sign-in. It doesn't start Claude Code.
 
 Three options open more. Each can be given several times.
 
@@ -92,7 +88,9 @@ grown past 1 MB.
 | The project | read and write |
 | The project's `.git` | commits work, in a linked worktree too; `hooks`, `config` and the like can't be changed ([more](#git)) |
 | Files that make programs outside run something: `.claude` settings, hooks, skills, plugins, commands and agents, `.mcp.json`, `.vscode`, `.idea`, `.cursor`, `.husky` | can't be created or changed, at any depth. Links in them at the top of the project: what they lead to can't be changed either |
-| The rest of your home directory, other disks, temporary files of other programs | can't be read, apart from what Claude Code needs to run (the programs, your git settings) |
+| Everything else on the Mac: your home directory, other projects, other disks, temporary files of other programs | can't be read, by Claude Code or by any shell command. It looks as if it weren't there: "No such file or directory" |
+| System programs, developer tools (Xcode, Homebrew, `/usr/local`), Claude Code itself | read only |
+| Your git settings | a copy with your name, email and a few harmless settings |
 | Login Keychain, clipboard, other apps, list of running programs, their arguments and environment variables | blocked |
 | Terminals | only the one veil makes for this session. Sequences that set the clipboard or save a file are taken out of the output |
 | Network, with a sign-in that veil holds | only veil's proxy, plus each `--allow-host` |
@@ -102,6 +100,27 @@ grown past 1 MB.
 
 Each project gets its own Claude Code settings in `~/.local/state/veil-sandbox`. Conversations of
 other projects, your user settings, plugins and skills are not visible.
+
+## How the sandbox works
+
+macOS has a sandbox in its kernel. Chrome and Apple's own programs use it. veil writes a list of
+what is allowed, hands it to `/usr/bin/sandbox-exec`, and starts Claude Code through that. The list
+applies to Claude Code and to everything it starts, and no program inside can take it off. All the
+rules are in [`seatbelt.py`](../src/veil/seatbelt.py).
+
+The network is closed except for veil's proxy. With `--allow-host`, veil also starts a small filter
+on your Mac that connects to the hosts on your list, on port 443 only, and to no address in your own
+network. Programs inside find it through `HTTPS_PROXY`. Those that ignore the variable get no
+connection.
+
+Apple has called `sandbox-exec` deprecated for years and doesn't document its rules. It still works
+in macOS 27, but an update could remove it or change what a rule does. So veil tests the sandbox
+instead of trusting it:
+
+- Before each start, a few quick tests: can a command read or write a file outside the project, list
+  your home directory, or connect to a port that isn't open to it? If one gets through, Claude Code
+  doesn't start.
+- After a macOS update, and the first time in a project, everything `--check` does.
 
 ## What the API may do for a command inside
 
@@ -161,9 +180,10 @@ The differences from `veil claude`:
 
 ## Limits
 
-- **Look at the changes before you run the project outside.** Claude Code can edit your `Makefile`,
-  `package.json`, tests and build scripts. That is its job, and no sandbox can tell a good edit from
-  a bad one. Run outside, they have your full access.
+- **Look at the changes before you run the project outside.** Claude Code works on your real files
+  and can edit your `Makefile`, `package.json`, tests, build scripts, `CLAUDE.md`, `.venv` and
+  `node_modules`. That is its job, and no sandbox can tell a good edit from a bad one. Run outside,
+  they have your full access. `git diff` doesn't show ignored directories such as `.venv`.
 - Images and PDFs are sent as they are. veil doesn't look for your details in them.
 - **Every allowed host is a way out.** A command in the sandbox can send the project to any host it
   can reach. Keep the list short. `github.com` is a wide opening.
@@ -173,8 +193,14 @@ The differences from `veil claude`:
 - All projects share one saved sign-in.
 - The sandbox shares the Mac's kernel. For code you don't trust at all, use a virtual machine, such
   as [Docker Sandboxes](agent-guard.md#optional-docker-sandboxes-sbx).
-- Hardware details (model, serial number, hardware ID) and the names of installed apps stay
-  readable.
+- A few things about the Mac stay readable: its model, its network name (often "Your-Names-MacBook"),
+  your user name, the names of the directories at the top of the disk, and which Homebrew programs
+  you have. The serial number, the hardware ID and your installed apps don't.
+- Tools in your home directory, such as `~/.cargo`, `~/.nvm` or `~/.local/bin`, aren't there inside.
+  Open them with `--read`.
+- No program inside can open a port, so a development server or a test that starts one fails.
+- Programs written in Go can't check certificates, because macOS's service for it is closed.
+  Their HTTPS requests fail, to an allowed host too.
 - Tools inside that need to create terminals of their own, such as `script` or `tmux`, don't work.
 - macOS's `mktemp` ignores `TMPDIR` and fails when called without a path.
   `mktemp "$TMPDIR/x.XXXXXX"` works.
@@ -184,16 +210,16 @@ The differences from `veil claude`:
 - veil's guard works inside, if `veil` was installed as a tool (`uv tool install`).
 - No `.claude` directory can be created, moved or deleted inside, in subdirectories too. Make it
   outside first if you want Claude Code to write notes or rules there.
-- The short name of a running program can be read by someone who guesses its process number.
 - Copying from inside Claude Code to your clipboard doesn't work. Select the text with the mouse.
-- Directories with `*`, `?`, `[` or `]` in their names can't be used.
 - macOS only.
 
 ## What has been tested
 
 Checked by hand with Claude Code 2.1.358 against a fake API: script mode, resuming a session, the
-interactive screen, resizing the window, and all 18 checks of `--check`.
+interactive screen, resizing the window, and all 21 checks of `--check`.
 Two security reviews found ways out. Those through files, terminals and other programs were tried
-again in the real sandbox after the fixes, and all were blocked. The refused API requests are covered by unit tests.
+again with the present rules, and all were blocked. So were 38 kinds of file operation on things
+outside: none told a file that exists from one that doesn't. The refused API requests are covered by
+unit tests. The present rules are new, and nobody but their author has reviewed them yet.
 
 Not tested: `veil claude --sign-in` with a real account, and `veil claude` against the real API.
