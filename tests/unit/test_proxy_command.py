@@ -106,6 +106,7 @@ def test_serve_answers_on_this_machine_and_stops(tmp_path, monkeypatch, free_por
         with pytest.raises(urllib.error.HTTPError) as refused:  # no token
             urllib.request.urlopen(f"http://127.0.0.1:{free_port}/v1/models", timeout=5)
         assert refused.value.code == 403
+        refused.value.close()
     finally:
         for server in servers:
             server.should_exit = True

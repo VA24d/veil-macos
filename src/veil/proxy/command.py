@@ -107,6 +107,9 @@ def running(port: int) -> bool:
     try:
         with opener.open(f"http://{HOST}:{port}/_veil/health", timeout=1) as answer:
             return answer.status == 200 and b'"veil"' in answer.read(64)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return False
     except (OSError, urllib.error.URLError, ValueError):
         return False
 
