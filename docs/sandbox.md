@@ -195,7 +195,9 @@ The differences from `veil claude`:
   as [Docker Sandboxes](agent-guard.md#optional-docker-sandboxes-sbx).
 - A few things about the Mac stay readable: its model, its network name (often "Your-Names-MacBook"),
   your user name, the names of the directories at the top of the disk, and which Homebrew programs
-  you have. The serial number, the hardware ID and your installed apps don't.
+  you have. So do facts about the directories above the project, such as their dates and how many
+  entries they have, but not the names in them. The serial number, the hardware ID and your installed
+  apps don't.
 - Tools in your home directory, such as `~/.cargo`, `~/.nvm` or `~/.local/bin`, aren't there inside.
   Open them with `--read`.
 - No program inside can open a port, so a development server or a test that starts one fails.
@@ -217,9 +219,10 @@ The differences from `veil claude`:
 
 Checked by hand with Claude Code 2.1.358 against a fake API: script mode, resuming a session, the
 interactive screen, resizing the window, and all 21 checks of `--check`.
-Two security reviews found ways out. Those through files, terminals and other programs were tried
+Two automated security reviews found ways out. Those through files, terminals and other programs were tried
 again with the present rules, and all were blocked. So were 38 kinds of file operation on things
 outside: none told a file that exists from one that doesn't. The refused API requests are covered by
-unit tests. The present rules are new, and nobody but their author has reviewed them yet.
+unit tests. A third automated review tried the present rules and found no way out of them. No
+outside security expert has looked at them.
 
 Not tested: `veil claude --sign-in` with a real account, and `veil claude` against the real API.

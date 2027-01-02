@@ -28,7 +28,29 @@ def test_only_listed_hosts(host, expected):
     assert egress.allowed(host, ["pypi.org", "*.example.com"]) is expected
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fd00::1"])
+@pytest.mark.parametrize("address", ["93.184.215.14", "2606:4700::6810:1", "64:ff9b::5db8:d70e"])
+def test_a_public_address_is_taken(monkeypatch, address):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [(0, 0, 0, "", (address, 443))])
+    assert asyncio.run(egress._address("pypi.org")) == address
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "224.0.0.1",
+        "::1",
+        "fd00::1",
+        "fec0::1",
+        "::ffff:10.0.0.1",
+        "::10.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "2002:a00:1::1",
+    ],
+)
 def test_a_name_that_leads_inside_is_not_followed(monkeypatch, address):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [(0, 0, 0, "", (address, 443))])
     assert asyncio.run(egress._address("pypi.org")) is None

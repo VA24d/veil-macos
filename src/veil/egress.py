@@ -14,6 +14,8 @@ import threading
 from collections.abc import Iterator, Mapping, Sequence
 
 _REQUEST = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):([0-9]{1,5}) HTTP/1\.[01]\r\n")
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV6_IN_USE = ipaddress.IPv6Network("2000::/3")  # all public addresses so far
 _LONGEST_HEAD = 16384
 _PATIENCE = 15
 _MANY = 256
@@ -37,11 +39,21 @@ def environment(port: int) -> Mapping[str, str]:
     }
 
 
+def _public(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64:  # an IPv4 address in the last 32 bits, which the network connects to
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip not in _IPV6_IN_USE:
+            return False
+    return ip.is_global and not ip.is_multicast
+
+
 async def _address(host: str) -> str | None:
     """A public address of the host. A name that leads into your own network stays closed."""
     found = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     addresses = [str(entry[4][0]) for entry in found]
-    return next((a for a in addresses if ipaddress.ip_address(a).is_global), None)
+    return next((a for a in addresses if _public(a)), None)
 
 
 async def _pass_on(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
