@@ -33,6 +33,7 @@ from veil.killswitch import (
     write,
 )
 from veil.killswitch import _run as REAL_RUN  # bound before conftest guards it
+from veil.proxy import probe
 
 T0 = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
 M30 = timedelta(minutes=30)
@@ -382,10 +383,11 @@ def terminal(monkeypatch):
 
 
 class TestCli:
-    def test_status_off_by_default(self, capsys):
+    def test_status_off_by_default(self, capsys, monkeypatch):
+        monkeypatch.setattr(probe, "mode", lambda _port: None)
         assert cmd(capsys, "status") == (
             ExitCode.OFF,
-            "veil: OFF, copy and paste are normal\n",
+            "veil: OFF, copy and paste are normal\nproxy: not running on port 8787\n",
             "",
         )
 

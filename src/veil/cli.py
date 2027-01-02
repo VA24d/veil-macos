@@ -97,6 +97,33 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         proxy_cmd = commands.add_parser(name, help=help_text)
         proxy_cmd.add_argument("--port", type=_port, default=8787, help="local port (default 8787)")
+    passthrough_cmd = commands.add_parser(
+        "passthrough",
+        help="HUMAN-ONLY: a proxy that sends your real details unchanged "
+        "(asks you to type 'passthrough')",
+    )
+    passthrough_cmd.add_argument(
+        "action",
+        nargs="?",
+        choices=("env",),
+        help='print the shell settings for it: eval "$(veil passthrough env)"',
+    )
+    passthrough_cmd.add_argument(
+        "--port", type=_port, default=8788, help="local port (default 8788)"
+    )
+    passthrough_cmd.add_argument(
+        "--for",
+        dest="duration",
+        metavar="DURATION",
+        type=_duration,
+        help="stop after this long, e.g. 30m or 2h (1m to 24h)",
+    )
+    # No options of its own or for Claude Code: a resumed conversation would be sent untranslated.
+    commands.add_parser(
+        "bypass",
+        help="HUMAN-ONLY: start a new Claude Code conversation without the proxy "
+        "(asks you to type 'unprotected')",
+    )
 
     if mac:
         sandbox = commands.add_parser(
@@ -412,7 +439,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_umask_at_start: int | None = None  # the user's own, for `veil bypass`
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    global _umask_at_start
+    _umask_at_start = os.umask(0o077)
+    os.umask(_umask_at_start)
     # First: hardening, parser construction and lazy imports can all fail before `run` can report
     # an error; a plain traceback could quote personal data (#38). The hooks stay installed for the
     # rest of the process: an error during interpreter shutdown must be redacted too.
@@ -457,6 +490,12 @@ def run(argv: Sequence[str] | None) -> int:
             write=args.write,
             only_check=args.check,
         )
+    if args.command == "passthrough":
+        return _passthrough_command(args)
+    if args.command == "bypass":
+        from veil.proxy import bypass
+
+        return bypass.launch(umask=_umask_at_start)
     if args.command == "install-shortcuts":
         return _shortcuts_command(args)
     if args.command == "menubar":
@@ -685,6 +724,17 @@ def _proxy_command(args: argparse.Namespace) -> int:
     return command.serve(config, paths.data_dir(), port=args.port, ask_passphrase=_ask_passphrase)
 
 
+def _passthrough_command(args: argparse.Namespace) -> int:
+    from veil.proxy import passthrough
+
+    config = paths.config_dir()
+    if args.action != "env":
+        return passthrough.serve(config, port=args.port, duration=args.duration)
+    if args.duration is not None:
+        raise VeilError("--for belongs to `veil passthrough`, not to env", exit_code=ExitCode.USAGE)
+    return passthrough.env(config, port=args.port)
+
+
 def _duration(text: str):
     from veil.killswitch import parse_duration
 
@@ -707,6 +757,10 @@ def _switch_command(args: argparse.Namespace) -> int:
         ui.err(f"veil: warning: {reading.problem}")
     if args.command == "status":
         ui.out(killswitch.status_line(reading, now))
+        from veil.proxy import probe
+
+        for line in probe.status_lines():
+            ui.out(line)
         if reading.switch.on and not reading.watching and not reading.switch.expired(now):
             # Switched ON, but nothing is sanitizing (a crashed or throttled watcher).
             down = killswitch.down_message()

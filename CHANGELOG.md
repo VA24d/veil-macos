@@ -53,6 +53,15 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 - `veil agent-guard install`: Claude Code refuses to start when its sandbox can't
   (`failIfUnavailable`), and sandboxed commands can't read the sign-ins of AWS, Azure, Google Cloud,
   Kubernetes, Docker, npm and git. Run `install` again to get this.
+- Proxy off levels (#25). `veil passthrough`: a separate proxy that forwards your real details
+  unchanged, on port 8788 with its own token, after a typed confirmation, optionally for a limited
+  time (`--for`).
+- `veil bypass`: a typed confirmation, then a new Claude Code conversation without the proxy. It
+  takes no Claude Code options, so a translated conversation can't be resumed through it.
+- The proxy refuses any request with an `x-veil` header. `veil on`/`off` don't change it.
+- A critical notification when `veil proxy` dies.
+- `veil status` has a second line for the proxy.
+- agent-guard denies `veil passthrough` and `veil bypass`.
 - `veil persona check` warning W116: a fake that is a common word (`AS`, `Will`, `Max`). Restoring a
   reply would change that word everywhere, in code too.
 - `veil proxy` and `veil env` (experimental): a local proxy that hides your details in what Claude

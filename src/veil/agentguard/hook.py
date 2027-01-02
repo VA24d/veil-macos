@@ -94,6 +94,8 @@ _BLOCKED_VEIL_SUBCMDS = frozenset(
         "clip",
         "on",
         "install-shortcuts",
+        "passthrough",
+        "bypass",
     }
 )
 _BLOCKED_VEIL_TWO_WORD_SUBCMDS = frozenset({("persona", "edit"), ("vault", "review")})

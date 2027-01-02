@@ -4,6 +4,9 @@
     eval "$(veil env)"  # in another terminal
     claude              # Claude Code as usual
 
+The proxy translates whether veil is ON or OFF (#25). While it runs, a watchdog process raises a
+notification if it dies (`watchdog.py`).
+
 The persona and the key are read once at start; restart the proxy after `veil persona edit`.
 """
 
@@ -12,8 +15,6 @@ import os
 import secrets
 import shlex
 import socket
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,8 +23,9 @@ from veil.crypto.keystore import KeyStore
 from veil.errors import Busy, StorageError
 from veil.exitcodes import ExitCode
 from veil.persona.store import PersonaStore
+from veil.proxy import probe, watchdog
+from veil.proxy.probe import HOST
 
-HOST = "127.0.0.1"
 TOKEN_FILE = "proxy.token"  # noqa: S105 - a file name
 HISTORY = Path("proxy") / "history.db"
 _CUSTOM_HEADERS = "ANTHROPIC_CUSTOM_HEADERS"
@@ -54,7 +56,7 @@ def serve(
     from veil.proxy.app import UPSTREAM, create_app
     from veil.proxy.history import StoredHistory
 
-    listener = _listen(port)
+    listener = listen(port, "veil proxy")
     with contextlib.closing(listener):
         keystore = KeyStore(config)
         identity = keystore.load(ask_passphrase)
@@ -67,13 +69,25 @@ def serve(
             )
             ui.err(f"veil: proxy on http://{HOST}:{port} (Control+C stops it)")
             ui.err('veil: in another terminal: eval "$(veil env)" && claude')
+            ui.err("veil: it translates whether veil is ON or OFF")
             ui.err("veil: images and PDFs are sent as they are; `files=` in the log counts them")
-            # uvicorn's own log would print URLs and tracebacks.
-            settings = uvicorn.Config(
-                app, log_config=None, log_level="critical", access_log=False, server_header=False
-            )
-            uvicorn.Server(settings).run(sockets=[listener])
+            with watchdog.watched(port):
+                uvicorn.Server(server_config(app)).run(sockets=[listener])
     return int(ExitCode.OK)
+
+
+def server_config(app, **settings):
+    """uvicorn without its own log, which would print URLs and tracebacks."""
+    import uvicorn
+
+    return uvicorn.Config(
+        app,
+        log_config=None,
+        log_level="critical",
+        access_log=False,
+        server_header=False,
+        **settings,
+    )
 
 
 class _Loaded:
@@ -90,40 +104,37 @@ class _Loaded:
         return self._keystore.recipient()
 
 
-def _listen(port: int) -> socket.socket:
+def listen(port: int, name: str) -> socket.socket:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((HOST, port))
     except OSError as exc:
         listener.close()
-        raise Busy(f"port {port} can't be used; is `veil proxy` already running?") from exc
+        raise Busy(f"port {port} can't be used; is `{name}` already running?") from exc
     return listener
 
 
 def running(port: int) -> bool:
-    """Whether a veil proxy answers on `port`."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://{HOST}:{port}/_veil/health", timeout=1) as answer:
-            return answer.status == 200 and b'"veil"' in answer.read(64)
-    except urllib.error.HTTPError as error:
-        error.close()
-        return False
-    except (OSError, urllib.error.URLError, ValueError):
-        return False
+    """Whether a translating veil proxy answers on `port`."""
+    return probe.mode(port) == "translate"
 
 
-def env(config: Path, *, port: int) -> int:
-    """Shell lines that send Claude Code through the proxy. Other custom headers are kept."""
+def print_env(port: int, value: str) -> None:
+    """The shell lines for a proxy on `port` with the token `value`. Other custom headers stay."""
     kept = [
         line
         for line in os.environ.get(_CUSTOM_HEADERS, "").splitlines()
-        if line.strip() and not line.lower().startswith("x-veil-token")
+        if line.strip() and not line.strip().lower().startswith("x-veil")
     ]
-    headers = "\n".join([*kept, f"x-veil-token: {token(config)}"])
+    headers = "\n".join([*kept, f"x-veil-token: {value}"])
     ui.out(f"export ANTHROPIC_BASE_URL=http://{HOST}:{port}")
     ui.out(f"export {_CUSTOM_HEADERS}={shlex.quote(headers)}")
+
+
+def env(config: Path, *, port: int) -> int:
+    """Shell lines that send Claude Code through the proxy."""
+    print_env(port, token(config))
     if not running(port):
         ui.err("veil: the proxy is not running; start it with `veil proxy`")
     return int(ExitCode.OK)
