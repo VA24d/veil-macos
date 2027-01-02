@@ -1,8 +1,23 @@
 # The Claude Code proxy (experimental)
 
-`veil proxy` runs on your machine between Claude Code and the Anthropic API. Your real details are
+The proxy runs on your machine between Claude Code and the Anthropic API. Your real details are
 replaced in everything Claude Code sends (prompts, file contents, tool output) and put back in what
 it receives, so it edits your real files while the API sees the persona.
+
+## The easy way
+
+```bash
+cd your-project
+veil claude
+```
+
+This starts the proxy and Claude Code together, with Claude Code in a sandbox (macOS only). See
+[the sandbox page](sandbox.md). Each `veil claude` has its own proxy, on a port the system picks,
+and it stops when Claude Code does.
+
+## In two terminals
+
+For other setups, such as Linux or Claude Code without the sandbox:
 
 ```bash
 veil proxy          # in one terminal; Control+C stops it
@@ -12,6 +27,12 @@ claude
 
 `veil env` sets `ANTHROPIC_BASE_URL` and a header with a local token for that terminal only. Other
 terminals talk to the API directly.
+
+## Several sessions at once
+
+You can run several `veil claude` sessions, and a `veil proxy` next to them. Their proxies share
+the encrypted history. Avoid having the same conversation open in two of them: each one then keeps
+repeating what it sent itself and doesn't see the other's newer turns.
 
 ## What it does
 
@@ -25,7 +46,8 @@ terminals talk to the API directly.
   model's tool calls back to the real name. See [MCP tool names](#mcp-tool-names).
 - Refuses instead of guessing. If something can't be translated safely, Claude Code shows an error
   that starts with `veil:` and names the place, never the value, and nothing is sent.
-- Logs routes, status codes and counts. Never text.
+- Logs routes, status codes and counts. Never text. `veil claude` writes this log
+  [to a file](sandbox.md#the-log); `veil proxy` prints it.
 
 ## MCP tool names
 
@@ -44,7 +66,7 @@ conversation can number two clashing tools the other way round if they appear in
 The proxy translates for as long as it runs. `veil on`, `veil off` and `veil toggle` are the
 clipboard switch and never change it. `veil status` shows the clipboard on one line and the proxy
 on the next; its exit code describes the clipboard only. It looks at ports 8787 and 8788, so a
-proxy on another port is not listed.
+proxy on another port is not listed. That includes the proxies of `veil claude`.
 
 No request can switch translation off. The proxy refuses any request that carries an `x-veil`
 header (its own token header, `x-veil-token`, is the exception) and sends nothing.
@@ -78,7 +100,10 @@ changed while it runs, and it exits when the time is up.
 
 ## If the proxy stops
 
-Requests from its sessions fail. Nothing retries against the API directly or removes
+With `veil claude`, the proxy is part of the same program. If it fails, veil ends Claude Code and
+says that the proxy stopped. No notification is shown.
+
+With `veil proxy`, requests from its sessions fail. Nothing retries against the API directly or removes
 `ANTHROPIC_BASE_URL`. If `veil proxy` crashes, is killed or its terminal is closed, a small
 second process shows a critical notification. Stopping it with Control+C shows none. Start
 `veil proxy` again; don't unset the variable in a session that was using it.
@@ -87,7 +112,8 @@ second process shows a critical notification. Stopping it with Control+C shows n
 
 - **Experimental.** Tested on macOS with Claude Code 2.1.358 in `-p` mode, against the real API and a
   fake one: reading and writing files, shell commands, resuming a session. Not yet tested in long
-  interactive sessions.
+  interactive sessions. `veil claude` has only been tested against a fake API
+  ([details](sandbox.md#what-has-been-tested)).
 - **A short fake that is also a word damages text and code.** With the fake initials `AS`, the
   model's `import numpy as np` is restored as `import numpy jd np`. Pick fakes that aren't
   words: `veil persona check` warns (W116) about common ones. If you keep one, put it in
@@ -101,7 +127,7 @@ second process shows a critical notification. Stopping it with Control+C shows n
   the fake value doesn't have).
 - A tool that isn't from an MCP server and has one of your details in its name makes every request
   fail.
-- After `veil persona edit`, restart the proxy.
+- After `veil persona edit`, restart the proxy (for `veil claude`, quit and start it again).
 - A forked session finds its parent's record through the thinking blocks and tool calls it
   repeats. A conversation with neither (thinking off, no tools) is translated again, as are
   conversations recorded by an earlier version.

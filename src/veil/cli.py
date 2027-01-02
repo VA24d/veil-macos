@@ -126,28 +126,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     if mac:
-        sandbox = commands.add_parser(
-            "sandbox",
-            help="run Claude Code with only this project's files and a short list of hosts",
-            description="Run all of Claude Code inside one sandbox: it can read and change the "
-            "project, and reach only the hosts it needs. Put Claude Code's own arguments after --.",
+        for name, help_text, description in (
+            (
+                "claude",
+                "start Claude Code with your details hidden, in a sandbox (one command)",
+                "Start the proxy, the sandbox and Claude Code together. Your details are replaced "
+                "in everything Claude Code sends. It can read and change this project only. Put "
+                "Claude Code's own arguments after --.",
+            ),
+            (
+                "sandbox",
+                "the sandbox alone: this project's files and a short list of hosts",
+                "Run all of Claude Code inside one sandbox: it can read and change the project, "
+                "and reach only the hosts it needs. It hides no details; `veil claude` does both. "
+                "Put Claude Code's own arguments after --.",
+            ),
+        ):
+            _add_sandbox_options(commands.add_parser(name, help=help_text, description=description))
+        signing = commands.choices["claude"].add_mutually_exclusive_group()
+        signing.add_argument(
+            "--sign-in", action="store_true", help="sign in to Claude for all projects, and stop"
         )
-        sandbox.add_argument(
-            "--project", type=Path, default=Path(), metavar="DIR", help="default: this directory"
+        signing.add_argument(
+            "--sign-out", action="store_true", help="delete the saved sign-in, and stop"
         )
-        sandbox.add_argument(
-            "--allow-host", action="append", default=[], metavar="HOST", help="e.g. pypi.org"
-        )
-        sandbox.add_argument(
-            "--read", action="append", default=[], type=Path, metavar="PATH", help="also readable"
-        )
-        sandbox.add_argument(
-            "--write", action="append", default=[], type=Path, metavar="PATH", help="also writable"
-        )
-        sandbox.add_argument(
-            "--check", action="store_true", help="try to get out, show what was blocked, and stop"
-        )
-        sandbox.add_argument("arguments", nargs="*", metavar="-- ARG", help="for Claude Code")
 
     clip = commands.add_parser("clip", help="sanitize or restore the clipboard (plain text only)")
     clip_commands = clip.add_subparsers(dest="clip_command", metavar="SUBCOMMAND")
@@ -439,7 +441,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_umask_at_start: int | None = None  # the user's own, for `veil bypass`
+def _add_sandbox_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--project", type=Path, default=Path(), metavar="DIR", help="default: this directory"
+    )
+    parser.add_argument(
+        "--allow-host", action="append", default=[], metavar="HOST", help="e.g. pypi.org"
+    )
+    for name in ("read", "write"):
+        parser.add_argument(
+            f"--{name}",
+            action="append",
+            default=[],
+            type=Path,
+            metavar="PATH",
+            help=f"also {'readable' if name == 'read' else 'writable'}",
+        )
+    parser.add_argument(
+        "--allow-repos",
+        action="store_true",
+        help="let commands create git repositories in the temporary directory (see the docs)",
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="try to get out, show what was blocked, and stop"
+    )
+    parser.add_argument("arguments", nargs="*", metavar="-- ARG", help="for Claude Code")
+
+
+_umask_at_start: int | None = None  # the user's own, for the commands that start Claude Code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -479,17 +508,8 @@ def run(argv: Sequence[str] | None) -> int:
         return _text_command(args)
     if args.command in ("proxy", "env"):
         return _proxy_command(args)
-    if args.command == "sandbox":
-        from veil import sandbox
-
-        return sandbox.run(
-            args.project,
-            args.arguments,
-            hosts=args.allow_host,
-            read=args.read,
-            write=args.write,
-            only_check=args.check,
-        )
+    if args.command in ("claude", "sandbox"):
+        return _sandbox_command(args)
     if args.command == "passthrough":
         return _passthrough_command(args)
     if args.command == "bypass":
@@ -722,6 +742,36 @@ def _proxy_command(args: argparse.Namespace) -> int:
     if args.command == "env":
         return command.env(config, port=args.port)
     return command.serve(config, paths.data_dir(), port=args.port, ask_passphrase=_ask_passphrase)
+
+
+def _sandbox_command(args: argparse.Namespace) -> int:
+    options = {
+        "hosts": args.allow_host,
+        "read": args.read,
+        "write": args.write,
+        "repos": args.allow_repos,
+        "only_check": args.check,
+        "umask": _umask_at_start,
+    }
+    if args.command == "sandbox":
+        from veil import sandbox
+
+        return sandbox.run(args.project, args.arguments, **options)
+    from veil import launch
+
+    config = paths.config_dir()
+    if args.sign_in:
+        return launch.sign_in(config, ask_passphrase=_ask_passphrase)
+    if args.sign_out:
+        return launch.sign_out(config)
+    return launch.run(
+        args.project,
+        args.arguments,
+        config=config,
+        data=paths.data_dir(),
+        ask_passphrase=_ask_passphrase,
+        **options,
+    )
 
 
 def _passthrough_command(args: argparse.Namespace) -> int:

@@ -6,6 +6,7 @@ import os
 import sqlite3
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from hypothesis import strategies as st
 
 from veil.crypto import age
 from veil.errors import Busy, DecryptFailed, StorageError, UnsafeEnvironment, VeilError
+from veil.fsutil import flock_exclusive
 from veil.proxy import history as history_mod
 from veil.proxy.contracts import MemoryHistory
 from veil.proxy.history import KEEP_DAYS, StoredHistory, inherit, remember_origin
@@ -385,12 +387,47 @@ def test_stale_init_files_are_removed(path, clock):
     assert not stale.exists()
 
 
-def test_a_second_opener_is_refused_while_the_first_is_open(path, clock):
-    with reopen(path, clock):
+def test_two_stores_open_at_once_and_both_commit(path, clock):
+    with reopen(path, clock) as one, reopen(path, clock) as two:
+        one.remember_sent("scope-A", "from one", "sent one")
+        one.commit()
+        two.remember_sent("scope-B", "from two", "sent two")
+        two.commit()
+        assert one.sent("scope-B", "from two") == "sent two"
+        assert two.sent("scope-A", "from one") == "sent one"
+    with reopen(path, clock) as after:
+        assert after.sent("scope-A", "from one") == "sent one"
+        assert after.sent("scope-B", "from two") == "sent two"
+
+
+def opening_lock(path: Path):
+    """What another proxy holds while it opens the file (flock is per open file, so this will do)."""
+    return flock_exclusive(path.with_name(path.name + ".lock"), "the history store")
+
+
+def test_opening_waits_for_another_opener(path, clock, monkeypatch):
+    seeded(path, clock)
+    held = opening_lock(path)
+    held.__enter__()
+    waits = []
+
+    def release(_seconds):
+        waits.append(1)
+        held.__exit__(None, None, None)
+
+    monkeypatch.setattr(history_mod.time, "sleep", release)
+    reopen(path, clock).close()
+    assert waits == [1]
+
+
+def test_opening_gives_up_as_busy_after_the_wait(path, clock, monkeypatch):
+    seeded(path, clock)
+    monkeypatch.setattr(history_mod, "OPEN_WAIT_SECONDS", 0.2)
+    with opening_lock(path):
+        started = time.monotonic()
         with pytest.raises(Busy):
             reopen(path, clock)
-        with pytest.raises(Busy):
-            reopen(path, clock, OTHER)  # refused before the key is even tried
+        assert time.monotonic() - started >= 0.2
     reopen(path, clock).close()
 
 

@@ -1,0 +1,8 @@
+{
+  "name": "veil-sandbox-runtime",
+  "private": true,
+  "description": "What `veil` installs for its sandbox, with the exact versions in package-lock.json",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.84"
+  }
+}

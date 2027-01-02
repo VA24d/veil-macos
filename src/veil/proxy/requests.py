@@ -209,6 +209,25 @@ class _Walk:
             return [self._strings(item, (*path, i)) for i, item in enumerate(value)]
         return self._copy(value, path)
 
+    def _everything(self, value: Json, path: Path) -> Json:
+        """Translate every string and every key. For `safeguards`, where Claude Code's auto mode
+        describes the session: the folders, the branch, the rules in force."""
+        if len(path) > MAX_DEPTH:
+            raise self._shape(path)
+        if isinstance(value, dict):
+            out = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise self._shape(path)
+                sent = self._text(key, (*path, key))
+                if sent in out:
+                    raise self._refuse("two keys become the same", path)
+                out[sent] = self._everything(item, (*path, sent))
+            return out
+        if isinstance(value, list):
+            return [self._everything(item, (*path, i)) for i, item in enumerate(value)]
+        return self._strings(value, path)
+
     # ── tool names ────────────────────────────────────────────────────────────
 
     def map_names(self, body: Json) -> None:
@@ -236,6 +255,7 @@ class _Walk:
                 "tools": self._tools,
                 "tool_choice": self._tool_choice,
                 "metadata": self._metadata,
+                "safeguards": self._everything,
             },
         )
 

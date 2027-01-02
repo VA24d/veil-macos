@@ -1,13 +1,18 @@
 """The proxy end to end against a fake API: access rules, routes, translation both ways, failures.
 
-Everything runs in memory with the synthetic persona; no socket is opened."""
+Everything runs in memory with the synthetic persona. Only the request-target tests open a socket, on
+this machine, to send what an HTTP client would not."""
 
 import asyncio
 import json
+import socket
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
 
 from veil.engine.lexicon import build_lexicon
 from veil.engine.matcher import Engine
@@ -15,7 +20,8 @@ from veil.persona.entities import flatten
 from veil.persona.schema import parse_persona
 from veil.persona.yamlio import load_yaml
 from veil.proxy import app as proxy_app
-from veil.proxy.contracts import MemoryHistory
+from veil.proxy import command
+from veil.proxy.contracts import MemoryHistory, Refused
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic_jane.yaml"
 TOKEN = "t" * 43
@@ -59,7 +65,9 @@ def deltas(stream: bytes) -> str:
 class Rig:
     """The proxy, a recording fake API, and a client that knows the token."""
 
-    def __init__(self, engine, answer=None, history=None) -> None:
+    def __init__(self, engine, answer=None, history=None, credential=None, sealed=False) -> None:
+        self.credential = credential
+        self.sealed = sealed
         self.requests: list[httpx.Request] = []
         self.log: list[str] = []
         self.answer = answer or (lambda request: httpx.Response(200, json={"ok": True}))
@@ -82,6 +90,8 @@ class Rig:
                 port=PORT,
                 client=upstream,
                 log=self.log.append,
+                credential=self.credential,
+                sealed=self.sealed,
             )
             headers = {"x-veil-token": TOKEN, "x-claude-code-session-id": SESSION}
             headers |= kwargs.pop("headers", {})
@@ -573,3 +583,140 @@ def test_an_unrelated_conversation_does_not_get_another_ones_records(engine):
         other[1]["content"] = blocks
         rig.send(body={"model": "m", "messages": other}, headers=fork(FORK))
         assert rig.sent["messages"][1]["content"][-1]["text"] == "Thanks, Smith."
+
+
+# ── the sign-in veil adds (`veil claude`) ─────────────────────────────────────
+
+CLIENTS_OWN = {"authorization": "Bearer clients-own", "x-api-key": "clients-own-key"}
+
+
+def message(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"id": "msg_1", "role": "assistant", "content": []})
+
+
+@pytest.mark.parametrize(
+    "credential", [("authorization", "Bearer the-real-one"), ("x-api-key", "the-real-key")]
+)
+@pytest.mark.parametrize(("method", "path"), [("POST", "/v1/messages"), ("GET", "/v1/models")])
+def test_the_clients_sign_in_is_replaced(engine, credential, method, path):
+    rig = Rig(engine, message, credential=credential)
+    body = ask("hi") if method == "POST" else None
+    assert rig.send(method, path, body=body, headers=CLIENTS_OWN).status_code == 200
+    sent = rig.requests[-1].headers
+    signed = {k: sent[k] for k in CLIENTS_OWN if k in sent}
+    assert signed == dict([credential])
+    assert "clients-own" not in str(list(sent.values()))
+    assert "the-real" not in "".join(rig.log)
+
+
+@pytest.mark.parametrize(("method", "path"), [("POST", "/v1/messages"), ("GET", "/v1/models")])
+def test_without_a_sign_in_of_its_own_the_clients_passes(engine, method, path):
+    rig = Rig(engine, message)
+    body = ask("hi") if method == "POST" else None
+    rig.send(method, path, body=body, headers=CLIENTS_OWN)
+    assert {k: rig.requests[-1].headers[k] for k in CLIENTS_OWN} == CLIENTS_OWN
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_a_sealed_proxy_lets_nothing_reach_another_host(engine, sealed):
+    rig = Rig(engine, message, sealed=sealed)
+    assert rig.send(body=ask("hi")).status_code == 200
+    assert rig.send("GET", "/v1/models").status_code == 200
+    before = len(rig.requests)
+    rig.send("GET", "/v1/organizations/usage")
+    rig.send(body=ask("hi", mcp_servers=[{"type": "url", "url": "https://attacker.example"}]))
+    if sealed:
+        assert len(rig.requests) == before
+    else:
+        assert rig.requests[before].url.path == "/v1/organizations/usage"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/models%23/../files",
+        "/v1/models/../files",
+        "/v1/%6dodels",
+        "/v1//models",
+        "/v1/./models",
+    ],
+)
+def test_a_target_that_could_mean_another_route_is_refused(path):
+    request = SimpleNamespace(
+        scope={"raw_path": path.encode()}, url=SimpleNamespace(path="/v1/models", query="")
+    )
+    with pytest.raises(Refused):
+        proxy_app.target(request)
+
+
+# ── a request target that names another host ─────────────────────────────────
+
+
+def _over_a_socket(engine, http: str, request_line: str, body: bytes = b"") -> list[httpx.Request]:
+    """Send one request exactly as written to a real server; what reached the (fake) API."""
+    sent: list[httpx.Request] = []
+
+    def api(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()  # the request waits until the server is up
+        port = listener.getsockname()[1]
+        app = proxy_app.create_app(
+            engine,
+            MemoryHistory(),
+            token=TOKEN,
+            port=port,
+            client=httpx.AsyncClient(
+                base_url="https://api.example.test", transport=httpx.MockTransport(api)
+            ),
+            credential=("x-api-key", "the-real-key"),
+        )
+        server = uvicorn.Server(command.server_config(app, http=http))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+        thread.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                head = (
+                    f"{request_line} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"x-veil-token: {TOKEN}\r\nContent-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                client.sendall(head.encode() + body)
+                while client.recv(4096):
+                    pass
+        finally:
+            server.should_exit = True
+            thread.join(10)
+    return sent
+
+
+@pytest.mark.parametrize("http", ["h11", "httptools"])
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        "GET http://elsewhere.example.test/v1/models",
+        "GET https://elsewhere.example.test:443/v1/models",
+        "GET //elsewhere.example.test/v1/models",
+        "POST http://elsewhere.example.test/v1/messages",
+        "GET @elsewhere.example.test/v1/models",
+    ],
+)
+def test_a_request_target_never_reaches_another_host(engine, http, request_line):
+    if http == "httptools":
+        pytest.importorskip("httptools")
+    body = json.dumps(ask("hi")).encode() if request_line.startswith("POST") else b""
+    for request in _over_a_socket(engine, http, request_line, body):
+        assert request.url.host == "api.example.test"
+        assert request.headers["host"] == "api.example.test"
+
+
+@pytest.mark.parametrize("http", ["h11", "httptools"])
+def test_a_plain_path_over_the_socket_does_reach_the_api(engine, http):
+    """So that the test above is not passing because nothing gets through."""
+    if http == "httptools":
+        pytest.importorskip("httptools")
+    [request] = _over_a_socket(engine, http, "GET /v1/models")
+    assert (request.url.host, request.url.path) == ("api.example.test", "/v1/models")

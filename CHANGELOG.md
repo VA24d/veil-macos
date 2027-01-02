@@ -8,6 +8,26 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Fixed
 
+- `veil sandbox` (macOS): a command in the sandbox could write to your other terminal windows and
+  read what you typed there. Claude Code now gets a terminal of its own, and the sandbox opens
+  only that one. Tools inside that need to create terminals, such as `script` or tmux, don't work.
+- `veil sandbox`: a command could leave something behind that runs outside later: git settings in
+  `.git`, in a submodule or in a new repository, files in `.claude/skills`, `.husky` or `.vscode`, or
+  a program in `node_modules/.bin` that veil itself would start. All of these are closed now.
+  `git init` needs `--allow-repos` and works in the temporary directory only.
+- `veil sandbox`: a command could read the environment variables of your other programs, API keys
+  included. `srt` leaves this open; veil now adds a rule.
+- `veil sandbox`: output could set your clipboard through the terminal (OSC 52). Such sequences are
+  taken out.
+- Proxy: a request target with `%`, `.` or `..` in its path is refused. With an old Starlette it could
+  reach another route than the one that was checked.
+- `veil sandbox`: with its output piped, a command could read what you type in the terminal. Input
+  from a terminal is now empty in that case.
+- `veil sandbox`: files created inside it had mode 0600. They now get your usual umask.
+- Proxy: several proxies can now use the history at the same time.
+- Proxy: Claude Code's auto mode works when a folder or branch name holds one of your details. The
+  description of the session that auto mode sends (`safeguards`) is translated; before, the proxy
+  refused every such request.
 - Proxy: an MCP tool whose name holds a persona detail no longer makes every request fail (#24).
   The name is translated in `tools`, `tool_choice`, earlier tool calls, tool references and text,
   and the model's calls are mapped back to the real name, streamed or not. A name that would
@@ -46,6 +66,11 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil claude` (macOS): one command that starts the proxy, the sandbox and Claude Code. With a
+  sign-in (`--sign-in`, kept encrypted for all projects, or `ANTHROPIC_API_KEY` or
+  `CLAUDE_CODE_OAUTH_TOKEN` from the shell), the token stays outside the sandbox and the proxy is
+  the only address Claude Code can reach, apart from `--allow-host`. veil asks before it installs
+  the sandbox. See `docs/sandbox.md`.
 - `veil sandbox` (macOS): runs all of Claude Code in one sandbox that can read and change only the
   project and reach only the hosts it needs; behind `veil proxy`, the proxy is the only way to the
   API. `veil sandbox --check` tries to get out and shows what was blocked. Needs Anthropic's

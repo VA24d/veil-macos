@@ -15,7 +15,7 @@ import os
 import secrets
 import shlex
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 from veil import fsutil, ui
@@ -28,7 +28,7 @@ from veil.proxy.probe import HOST
 
 TOKEN_FILE = "proxy.token"  # noqa: S105 - a file name
 HISTORY = Path("proxy") / "history.db"
-_CUSTOM_HEADERS = "ANTHROPIC_CUSTOM_HEADERS"
+CUSTOM_HEADERS = "ANTHROPIC_CUSTOM_HEADERS"
 
 
 def token(config: Path) -> str:
@@ -52,28 +52,36 @@ def serve(
     import httpx
     import uvicorn
 
-    from veil.engine.load import load_engine
     from veil.proxy.app import UPSTREAM, create_app
+
+    with (
+        contextlib.closing(listen(port, "veil proxy")) as listener,
+        opened(config, data, ask_passphrase) as (engine, history, _),
+    ):
+        client = httpx.AsyncClient(base_url=UPSTREAM, follow_redirects=False)
+        app = create_app(engine, history, token=token(config), port=port, client=client, log=ui.err)
+        ui.err(f"veil: proxy on http://{HOST}:{port} (Control+C stops it)")
+        ui.err('veil: in another terminal: eval "$(veil env)" && claude')
+        ui.err("veil: it translates whether veil is ON or OFF")
+        ui.err("veil: images and PDFs are sent as they are; `files=` in the log counts them")
+        with watchdog.watched(port):
+            uvicorn.Server(server_config(app)).run(sockets=[listener])
+    return int(ExitCode.OK)
+
+
+@contextlib.contextmanager
+def opened(
+    config: Path, data: Path, ask_passphrase: Callable[[], str] | None = None
+) -> Iterator[tuple]:
+    """What a translating proxy needs: the engine, the history and the key."""
+    from veil.engine.load import load_engine
     from veil.proxy.history import StoredHistory
 
-    listener = listen(port, "veil proxy")
-    with contextlib.closing(listener):
-        keystore = KeyStore(config)
-        identity = keystore.load(ask_passphrase)
-        engine = load_engine(_Loaded(keystore, identity), PersonaStore(config))
-        history = StoredHistory(data / HISTORY, identity)
-        with contextlib.closing(history):
-            client = httpx.AsyncClient(base_url=UPSTREAM, follow_redirects=False)
-            app = create_app(
-                engine, history, token=token(config), port=port, client=client, log=ui.err
-            )
-            ui.err(f"veil: proxy on http://{HOST}:{port} (Control+C stops it)")
-            ui.err('veil: in another terminal: eval "$(veil env)" && claude')
-            ui.err("veil: it translates whether veil is ON or OFF")
-            ui.err("veil: images and PDFs are sent as they are; `files=` in the log counts them")
-            with watchdog.watched(port):
-                uvicorn.Server(server_config(app)).run(sockets=[listener])
-    return int(ExitCode.OK)
+    keystore = KeyStore(config)
+    identity = keystore.load(ask_passphrase)
+    engine = load_engine(_Loaded(keystore, identity), PersonaStore(config))
+    with contextlib.closing(StoredHistory(data / HISTORY, identity)) as history:
+        yield engine, history, identity
 
 
 def server_config(app, **settings):
@@ -120,16 +128,21 @@ def running(port: int) -> bool:
     return probe.mode(port) == "translate"
 
 
-def print_env(port: int, value: str) -> None:
-    """The shell lines for a proxy on `port` with the token `value`. Other custom headers stay."""
+def headers_with(env: Mapping[str, str], value: str) -> str:
+    """Claude Code's custom headers with the token `value`. Other ones stay."""
     kept = [
         line
-        for line in os.environ.get(_CUSTOM_HEADERS, "").splitlines()
+        for line in env.get(CUSTOM_HEADERS, "").splitlines()
         if line.strip() and not line.strip().lower().startswith("x-veil")
     ]
-    headers = "\n".join([*kept, f"x-veil-token: {value}"])
+    return "\n".join([*kept, f"x-veil-token: {value}"])
+
+
+def print_env(port: int, value: str) -> None:
+    """The shell lines for a proxy on `port` with the token `value`."""
+    headers = headers_with(os.environ, value)
     ui.out(f"export ANTHROPIC_BASE_URL=http://{HOST}:{port}")
-    ui.out(f"export {_CUSTOM_HEADERS}={shlex.quote(headers)}")
+    ui.out(f"export {CUSTOM_HEADERS}={shlex.quote(headers)}")
 
 
 def env(config: Path, *, port: int) -> int:

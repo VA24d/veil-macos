@@ -30,6 +30,7 @@ from veil.errors import VeilError
 from veil.proxy.contracts import Chain, History, Json, Refused
 from veil.proxy.requests import translate_request
 from veil.proxy.responses import StreamRestorer, restore_message
+from veil.proxy.sealed import READABLE, check_request
 from veil.proxy.toolnames import keep_tool_names
 
 UPSTREAM = "https://api.anthropic.com"
@@ -58,10 +59,10 @@ _NOT_FORWARDED = _HOP_BY_HOP | {"host", "content-length", "accept-encoding", "co
 _NOT_RETURNED = _HOP_BY_HOP | {"content-length", "content-encoding"}
 # Credentials and random ids: they say nothing about the persona, and a short form could occur in
 # one by chance. Every other header value is checked.
+_CREDENTIALS = ("authorization", "x-api-key")
 _OPAQUE_HEADERS = frozenset(
     [
-        "authorization",
-        "x-api-key",
+        *_CREDENTIALS,
         "x-claude-code-session-id",
         "x-claude-code-agent-id",
         "x-client-request-id",
@@ -79,9 +80,14 @@ def create_app(
     port: int,
     client: httpx.AsyncClient,
     log: Log = lambda line: None,
+    credential: tuple[str, str] | None = None,
+    sealed: bool = False,
 ) -> Starlette:
-    """`client` has the upstream as its base URL; the caller closes it."""
-    proxy = _Proxy(keep_tool_names(engine), history, token, port, client, log)
+    """`client` has the upstream as its base URL; the caller closes it. `credential` is the header
+    that signs requests in, for a client that must not have it (`veil claude`). `sealed` is for a
+    client whose network is closed: what would make the API contact another host is refused
+    (`sealed.py`)."""
+    proxy = _Proxy(keep_tool_names(engine), history, token, port, client, log, credential, sealed)
     return Starlette(routes=[Route("/{path:path}", proxy.handle, methods=METHODS)])
 
 
@@ -121,7 +127,11 @@ class _Proxy:
         port: int,
         client: httpx.AsyncClient,
         log: Log,
+        credential: tuple[str, str] | None,
+        sealed: bool,
     ) -> None:
+        self._sealed = sealed
+        self._credential = credential
         self._engine = engine
         self._history = history
         self._gate = Gate(token, port, health="ok")
@@ -157,6 +167,8 @@ class _Proxy:
 
     async def _messages(self, request: Request, path: str) -> Response:
         body = _parse(await read_body(request), request.headers.get("content-encoding"))
+        if self._sealed:
+            check_request(body)
         self._check_url(request)
         headers = self._request_headers(request)
         scope = scope_of(request.headers.get("x-claude-code-session-id"), body)
@@ -229,11 +241,14 @@ class _Proxy:
     async def _pass(self, request: Request) -> Response:
         if request.method not in ("GET", "HEAD") or await read_body(request):
             raise Refused("this route is not supported by veil")
+        path = target(request)
+        if self._sealed and not READABLE.fullmatch(path.partition("?")[0]):
+            raise Refused("this route is closed in `veil claude`")
         self._check_url(request)
         upstream = await self._client.send(
             self._client.build_request(
                 request.method,
-                target(request),
+                path,
                 headers=self._request_headers(request),
                 timeout=TIMEOUT,
             ),
@@ -261,6 +276,11 @@ class _Proxy:
                 continue
             if name not in _OPAQUE_HEADERS and not self._is_clean(value):
                 raise Refused(f"untranslated detail in the header {name}")
+        if self._credential is not None:
+            # Whatever the client sent goes: with a key of its own, a command in the sandbox could
+            # send the project to another account.
+            headers = [(n, v) for n, v in headers if n not in _CREDENTIALS]
+            headers.append(self._credential)
         return headers
 
 
@@ -331,6 +351,12 @@ def target(request: Request) -> str:
     raw = request.scope.get("raw_path") or request.url.path.encode()
     query = request.url.query
     path = raw.decode("latin-1").partition("?")[0]
+    if not path.startswith("/"):  # a full URL here could name another host
+        raise Refused("the request target is not a path")
+    parts = path[1:].split("/") if path != "/" else []
+    if "%" in path or any(part in ("", ".", "..") for part in parts):
+        # The route was chosen by the decoded path. This one must not mean another.
+        raise Refused("the request target is not a plain path")
     return f"{path}?{query}" if query else path
 
 

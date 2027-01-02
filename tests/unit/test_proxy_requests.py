@@ -416,6 +416,40 @@ def full_body() -> dict:
     }  # fmt: skip
 
 
+AUTO_MODE = {
+    "messages": [{"role": "user", "content": "hi"}],
+    "safeguards": [
+        {
+            "type": "dangerous_tool_use",
+            "classifier_context": {
+                "v": 1,
+                "home_dir": "/home/janed",
+                "restricted": False,
+                "git_state": {"root": None, "branch": "jane-doe/fix"},
+                "rules": {"Read(/home/janed/**)": ["cliArg"]},
+            },
+        }
+    ],
+}
+
+
+class TestAutoMode:
+    """Claude Code's auto mode (its default since 2.1.35x) describes the session in `safeguards`."""
+
+    def test_it_is_translated_keys_included(self, engine):
+        out = run(AUTO_MODE, engine).body["safeguards"][0]["classifier_context"]
+        assert out["home_dir"] == "/home/alexs"
+        assert out["git_state"]["branch"] == "alex-smith/fix"
+        assert out["rules"] == {"Read(/home/alexs/**)": ["cliArg"]}
+        assert (out["v"], out["restricted"], out["git_state"]["root"]) == (1, False, None)
+
+    def test_two_keys_that_become_one_are_refused(self, engine):
+        body = copy.deepcopy(AUTO_MODE)
+        body["safeguards"][0] = {"/home/janed": 1, "/home/alexs": 2}
+        with pytest.raises(Refused):
+            run(body, engine)
+
+
 class TestStructure:
     def test_order_and_unknown_fields_survive(self, engine):
         body = {

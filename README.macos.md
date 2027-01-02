@@ -89,25 +89,19 @@ veil status                                     # ON or OFF
 
 Measurements, the backends and the RAM disk: [docs/macos.md](docs/macos.md).
 
-## Claude Code: `veil proxy` (experimental)
+## Claude Code: `veil claude` (experimental)
 
 ```bash
-veil proxy                    # in one terminal
-eval "$(veil env)" && claude  # in another
+cd your-project
+veil claude
 ```
 
-Claude Code works on your real files; the API sees the persona. Read the limits first:
+Claude Code works on your real files; the API sees the persona. It also runs in a sandbox that can
+read and change this project only. The first time, you need Node.js 22.12 or later, and veil asks
+to install the sandbox and to sign you in.
+
+Details and limits: [`docs/sandbox.md`](docs/sandbox.md). For the proxy on its own, see
 [`docs/proxy.md`](docs/proxy.md).
-
-## Claude Code in a sandbox: `veil sandbox`
-
-```bash
-npm install -g @anthropic-ai/sandbox-runtime@0.0.84   # optional tool it needs
-veil sandbox --check                                  # shows what is blocked
-veil sandbox                                          # Claude Code sees only this project
-```
-
-Details and limits: [`docs/sandbox.md`](docs/sandbox.md).
 
 ## Coding agents: `veil agent-guard`
 

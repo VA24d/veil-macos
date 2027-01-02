@@ -27,8 +27,13 @@ All four kinds of rows share one table, so the file does not show how many of ea
 file is never replaced by a fresh one, and a decrypt failure is never "not found". The file is
 created whole (temp file, then rename), 0600 in a 0700 directory. Journal mode is DELETE: the
 journal is a private file of the same mode, deleted at each commit (SQLite's exclusive locking mode
-would leave it behind), and it holds only what the file holds. One process at a time (flock on a
-separate lock file for the life of the object). Errors say what failed, never a path or a value.
+would leave it behind), and it holds only what the file holds. Errors say what failed, never a path
+or a value.
+
+**Several proxies at once.** Each `veil claude` has its own proxy, and they share this file. SQLite
+locks each transaction; a separate lock file (flock) covers opening, where the file is created and
+cleaned up. The cache is per process. It can only be behind for a conversation that is open in two
+processes, and then each one keeps repeating what it sent itself.
 
 **Durability.** `commit()` writes everything pending in one transaction with synchronous=FULL (the
 journal and the file are fsynced; a crash leaves the old state or the new one). Not F_FULLFSYNC:
@@ -53,11 +58,11 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from veil.crypto import age
-from veil.errors import DecryptFailed, StorageError
+from veil.errors import Busy, DecryptFailed, StorageError
 from veil.fsutil import check_private_file, ensure_private_dir, flock_exclusive, fsync_dir
 from veil.proxy.contracts import History, Json
 
@@ -65,6 +70,7 @@ KEEP_DAYS = 30
 FORMAT_VERSION = 1
 APPLICATION_ID = 0x56454C48  # "VELH"
 CACHE_BYTES = 64 << 20
+OPEN_WAIT_SECONDS = 10.0  # for another proxy that is opening the file
 
 _WHAT = "the history store"
 _SECRET_LABEL = b"veil history secret v1\0"
@@ -215,7 +221,7 @@ class StoredHistory:
             return deleted
 
     def close(self) -> None:
-        """Release the file and the lock. Writes that were not committed are dropped."""
+        """Release the file. Writes that were not committed are dropped."""
         with self._lock:
             self._pending.clear()
             self._touch.clear()
@@ -230,7 +236,11 @@ class StoredHistory:
     def _open(self, path: Path) -> None:
         with _io_errors():
             ensure_private_dir(path.parent, "the history directory")
-            self._stack.enter_context(flock_exclusive(path.with_name(path.name + ".lock"), _WHAT))
+        with _opening(path):
+            self._open_locked(path)
+
+    def _open_locked(self, path: Path) -> None:
+        with _io_errors():
             _remove_stale_inits(path)
             if os.path.lexists(path):
                 check_private_file(path, _WHAT)
@@ -238,11 +248,15 @@ class StoredHistory:
                 _create(path, self._identity)
             for suffix in _SIDE_FILES:
                 side = path.with_name(path.name + suffix)
-                if os.path.lexists(side):
-                    check_private_file(side, f"a side file of {_WHAT}")
+                try:
+                    if os.path.lexists(side):
+                        check_private_file(side, f"a side file of {_WHAT}")
+                except StorageError:
+                    if os.path.lexists(side):  # otherwise another proxy finished its commit
+                        raise
         with _io_errors():
             con = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-            self._stack.callback(con.close)  # runs before the lock is released
+            self._stack.callback(con.close)
             for pragma in _PRAGMAS:
                 row = con.execute(pragma).fetchone()
                 if pragma == "PRAGMA journal_mode=DELETE" and row != ("delete",):
@@ -491,6 +505,23 @@ def _create(path: Path, identity: age.Identity) -> None:
         with contextlib.suppress(OSError):
             temp.unlink()
         raise
+
+
+@contextlib.contextmanager
+def _opening(path: Path) -> Iterator[None]:
+    """One process opens the file at a time; the others wait their turn."""
+    lock = path.with_name(path.name + ".lock")
+    give_up = time.monotonic() + OPEN_WAIT_SECONDS
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(flock_exclusive(lock, _WHAT))
+                break
+            except Busy:
+                if time.monotonic() >= give_up:
+                    raise
+                time.sleep(0.05)
+        yield
 
 
 def _remove_stale_inits(path: Path) -> None:
