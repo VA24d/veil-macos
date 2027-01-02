@@ -7,7 +7,9 @@ Design #70 §5.2, §5.3 and §7, plus the findings of the step-0 prototype.
 even if the persona changed since (the API ties signed thinking to what it saw before). Listed
 sensitive terms are generalized first, as `veil translate` does. The model's own earlier text is
 not translated again: its original comes from the replay store, by position (`Chain`) or tool id.
-Thinking blocks and server tool blocks are never touched.
+Thinking blocks and server tool blocks are never touched. A forked conversation reads its parent's
+records (`history.inherit`). MCP tool names are translated wherever the API reads them as names,
+one choice per name (`toolnames.map_tool_names`); the reply is restored with the same choices.
 
 **Last check.** Unknown fields must pass through, so afterwards every string that was neither
 translated, replayed nor exempted, and every dict key, must be unchanged by `Engine.forward` and
@@ -20,13 +22,14 @@ schema words (`<key>` otherwise). Unexpected shapes are refused too, never passe
 The caller commits the history after this returns; nothing here does.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from veil.engine.matcher import Engine
 from veil.persona import canary
 from veil.proxy.contracts import Chain, History, Json, Refused
-from veil.proxy.toolnames import BUILTIN_TOOLS
+from veil.proxy.history import inherit
+from veil.proxy.toolnames import BUILTIN_TOOLS, ToolNames, map_tool_names
 
 MAX_DEPTH = 100  # nesting of dicts and lists; deeper is refused
 ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
@@ -56,15 +59,27 @@ class Outgoing:
     generalized: int  # sensitive terms generalized
     ambiguous: int  # fake forms already present in newly translated text
     passed_binary: int  # images/documents passed through
+    engine: Engine  # restores the reply: the persona, plus any tool name that needed a form
+    tool_names: dict[str, str]  # MCP name sent → real name
 
 
 def translate_request(body: Json, engine: Engine, history: History, scope: str) -> Outgoing:
     """The body to send upstream for `body`. Raises `Refused` (value-free) when it can't be made
     safe; `VeilError` from `history` propagates."""
-    walk = _Walk(engine, history, scope)
+    walk = _Walk(engine, inherit(history, scope, body), scope)
+    walk.map_names(body)
     out = walk.body(body)
     walk.last_check(out)
-    return Outgoing(out, walk.chain, walk.translated, walk.generalized, walk.ambiguous, walk.binary)
+    return Outgoing(
+        out,
+        walk.chain,
+        walk.translated,
+        walk.generalized,
+        walk.ambiguous,
+        walk.binary,
+        walk.names.engine,
+        walk.names.real,
+    )
 
 
 Path = tuple[str | int, ...]
@@ -74,6 +89,7 @@ Handler = Callable[[Json, Path], Json]
 class _Walk:
     def __init__(self, engine: Engine, history: History, scope: str) -> None:
         self.engine = engine
+        self.names = ToolNames(engine, {})
         self.history = history
         self.scope = scope
         self.chain = Chain()
@@ -163,9 +179,9 @@ class _Walk:
         if sent is not None:
             self.translated += sent != value
             return sent
-        sensitive = self.engine.sensitive(value)
+        sensitive = self.names.outside(value, self.engine.sensitive(value))
         source = Engine.generalize(value, sensitive) if sensitive else value
-        out = self.engine.forward(source)
+        out = self.names.engine.forward(source)
         self.generalized += len(sensitive)
         self.ambiguous += sum(self.engine.ambiguous(value).values())
         self.translated += out != value
@@ -193,6 +209,21 @@ class _Walk:
             return [self._strings(item, (*path, i)) for i, item in enumerate(value)]
         return self._copy(value, path)
 
+    # ── tool names ────────────────────────────────────────────────────────────
+
+    def map_names(self, body: Json) -> None:
+        self.names = map_tool_names(
+            _tool_names(body), self.engine, self.history, self.scope, self._clean
+        )
+
+    def _name(self, value: Json, path: Path) -> Json:
+        sent = self.names.sent.get(value) if isinstance(value, str) else None
+        if sent is None:  # not an MCP name, or none that can be sent: the last check decides
+            return self._copy(value, path)
+        self._done.add(path)
+        self.translated += sent != value
+        return sent
+
     # ── the body ──────────────────────────────────────────────────────────────
 
     def body(self, body: Json) -> dict:
@@ -203,6 +234,7 @@ class _Walk:
                 "system": self._system,
                 "messages": self._messages,
                 "tools": self._tools,
+                "tool_choice": self._tool_choice,
                 "metadata": self._metadata,
             },
         )
@@ -211,6 +243,11 @@ class _Walk:
         if not isinstance(value, dict):
             return self._copy(value, path)
         return self._map(value, path, {"user_id": self._exempt})
+
+    def _tool_choice(self, value: Json, path: Path) -> Json:
+        if not isinstance(value, dict):
+            return self._copy(value, path)
+        return self._map(value, path, {"name": self._name})
 
     def _system(self, value: Json, path: Path) -> Json:
         if isinstance(value, str):
@@ -284,6 +321,8 @@ class _Walk:
             )
         if kind == "image":
             return self._map(block, path, {"source": self._media_source})
+        if kind == "tool_reference":
+            return self._map(block, path, {"tool_name": self._name})
         return self._copy(block, path)
 
     def _content(self, value: Json, path: Path) -> Json:
@@ -324,7 +363,8 @@ class _Walk:
         if kind == "text":
             return self._map(block, path, {"text": self._replay_text})
         if kind == "tool_use":
-            return self._map(block, path, {"id": self._exempt, "input": self._replay_input(block)})
+            handlers = {"id": self._exempt, "name": self._name, "input": self._replay_input(block)}
+            return self._map(block, path, handlers)
         return self._copy(block, path)
 
     def _replay_text(self, value: Json, path: Path) -> Json:
@@ -360,6 +400,7 @@ class _Walk:
         if not isinstance(value, list):
             raise self._shape(path)
         handlers: dict[str, Handler] = {
+            "name": self._name,
             "description": self._maybe_text,
             "input_schema": self._schema,
         }
@@ -413,6 +454,28 @@ class _Walk:
         elif isinstance(value, list):
             for i, item in enumerate(value):
                 self.last_check(item, (*path, i))
+
+
+def _tool_names(body: Json) -> Iterator[str]:
+    """Every tool name in a request: declared, chosen, called or referred to."""
+    if not isinstance(body, dict):
+        return
+    choice = body.get("tool_choice")
+    items = [*_dicts(body.get("tools")), *([choice] if isinstance(choice, dict) else [])]
+    for message in _dicts(body.get("messages")):
+        for block in _dicts(message.get("content")):
+            if block.get("type") in ("tool_use", "tool_reference"):
+                items.append(block)
+            elif block.get("type") == "tool_result":
+                items += _dicts(block.get("content"))
+    for item in items:
+        for key in ("name", "tool_name"):
+            if isinstance(item.get(key), str):
+                yield item[key]
+
+
+def _dicts(value: Json) -> list[dict]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
 def _is_attribution(block: Json) -> bool:

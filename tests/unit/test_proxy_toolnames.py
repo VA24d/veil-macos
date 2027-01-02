@@ -72,7 +72,7 @@ def test_the_persona_comes_before_a_tool_name(real):
     assert engine.forward(f"at {real} today") == "at Zork today"
 
 
-@pytest.mark.parametrize("name", ["mcp__jane-doe-dev__push", "JaneDoe", "Jane"])
+@pytest.mark.parametrize("name", ["jane-doe-dev", "JaneDoe", "Jane"])
 def test_other_names_are_still_checked(plain, name):
     with pytest.raises(Refused, match=r"tools\[0\]\.name"):
         send(plain, {"tools": [tool(name)]})

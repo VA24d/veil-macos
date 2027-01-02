@@ -153,7 +153,7 @@ class _Proxy:
         if upstream.status_code != 200 or path == COUNT_TOKENS:
             return StreamingResponse(_raw(upstream), upstream.status_code, returned)
         if kind == "text/event-stream":
-            restorer = StreamRestorer(self._engine, self._history, scope, out.chain)
+            restorer = StreamRestorer(out.engine, self._history, scope, out.chain, out.tool_names)
             return StreamingResponse(self._restored(upstream, restorer), 200, returned)
         try:
             answer = json.loads(await upstream.aread())
@@ -161,7 +161,9 @@ class _Proxy:
             raise Refused("the API's answer is not valid JSON") from None
         finally:
             await upstream.aclose()
-        message = restore_message(answer, self._engine, self._history, scope, out.chain)
+        message = restore_message(
+            answer, out.engine, self._history, scope, out.chain, out.tool_names
+        )
         return Response(_dump(message), 200, returned)
 
     async def _restored(
