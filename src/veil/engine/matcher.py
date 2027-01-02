@@ -285,6 +285,11 @@ class Matcher:
         hits, _ = self._guarded_hits(mapped)
         return [span for h in hits if (span := mapped.to_raw(h.start, h.end)) is not None]
 
+    def occurrences(self, mapped: Mapped) -> list[tuple[int, int]]:
+        """Raw spans of every form in the text, also those a phrase or a longer form hides."""
+        spans = (mapped.to_raw(h.start, h.end) for h in self._index.find(mapped.prepared))
+        return [span for span in spans if span is not None]
+
     def protected(self, raw: str) -> list[tuple[int, int]]:
         """Raw spans of the never_translate / never_reverse phrases in `raw`."""
         mapped = Mapped(raw)

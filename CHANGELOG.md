@@ -12,6 +12,8 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
   The name is translated in `tools`, `tool_choice`, earlier tool calls, tool references and text,
   and the model's calls are mapped back to the real name, streamed or not. A name that would
   clash with another tool, or exceed 64 characters, is cut and numbered.
+- Proxy: a streamed answer could keep part of a fake name when it ran into the start of a
+  `never_reverse` phrase (`SmithAlex Smith Stadiumx`). It now equals the answer restored in one piece.
 - Proxy: a forked session (`--fork-session`) now reads its parent's encrypted record, so earlier
   turns are sent as they were instead of being translated again (#24). The parent is found by the
   thinking signatures and tool call ids the fork repeats, which only one conversation can have.

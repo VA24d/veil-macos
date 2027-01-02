@@ -196,6 +196,11 @@ class TextRestorer:
         # a guarded form is held while a keyword could still arrive within its window.
         items = [(m.start, m.end, 0) for m in matches if m.start >= off]
         items += [g for g in guarded if g[0] >= off]
+        if tail is not None:
+            # A kept phrase that may still be forming hides the forms it overlaps. If it breaks
+            # ("Alex Smith Stadium" + "x"), they count again: hold those that reach into it.
+            hidden = self._matcher.occurrences(mapped)
+            items += [(s, e, 0) for s, e in hidden if off <= s < cut < e]
         units = _unit_offsets(settled, _one_unit(matches, names)) if guarded else None
         # A name still forming at the end can turn its letters into one unit. The tail rule
         # holds those it can see; `names_longest` covers a look-alike spelling (`fold`).

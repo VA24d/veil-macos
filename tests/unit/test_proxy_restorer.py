@@ -276,6 +276,17 @@ class TestWindows:
         for pieces in split_forms(text):
             check(engine, text, pieces)
 
+    @pytest.mark.parametrize(
+        "text", ["/home/alexsSmithAlex Smith Stadiumx", "SmithAlex Smith Stadiumx"]
+    )
+    def test_a_form_hidden_by_a_phrase_that_then_breaks(self, engine, tight, text):
+        # "SmithAlex" overlaps the kept "Alex Smith Stadium", until the "x" shows that this isn't it
+        for persona in (engine, tight):
+            check(persona, text, [text])
+            check(persona, text, list(text))
+            for pieces in split_forms(text):
+                check(persona, text, pieces)
+
 
 class TestProperty:
     @settings(max_examples=EXAMPLES, deadline=None)
