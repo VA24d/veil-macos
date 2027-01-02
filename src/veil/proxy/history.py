@@ -15,6 +15,12 @@ Every other row is `(key, value, day)`:
   other, so rows don't show which texts held nothing.
 - day: the day the row was last used, as a number of days. The only plain thing in the file.
 
+**Forks.** `--fork-session` starts a new session id, so a new scope. The API makes each thinking
+signature and tool_use id once, so the response side notes which conversation produced each one
+(`remember_origin`), and a request that repeats one reads that conversation's records too
+(`inherit`). A conversation that only looks like another (same words, no such mark) shares
+nothing with it. These notes are `sent` rows like any other: keyed and encrypted.
+
 All four kinds of rows share one table, so the file does not show how many of each there are.
 
 **Safety.** Any unreadable, corrupt, foreign or undecryptable file raises a VeilError; an existing
@@ -53,7 +59,7 @@ from pathlib import Path
 from veil.crypto import age
 from veil.errors import DecryptFailed, StorageError
 from veil.fsutil import check_private_file, ensure_private_dir, flock_exclusive, fsync_dir
-from veil.proxy.contracts import Json
+from veil.proxy.contracts import History, Json
 
 KEEP_DAYS = 30
 FORMAT_VERSION = 1
@@ -357,6 +363,102 @@ class StoredHistory:
                     con.execute("ROLLBACK")
             raise
         return changed
+
+
+# ── Forked conversations ──────────────────────────────────────────────────────
+
+_ORIGINS = "\0origin"  # no session's scope: one header value can't hold a NUL
+_MARKS = {"thinking": "signature", "redacted_thinking": "data", "tool_use": "id"}
+
+
+def _mark(block: object) -> str | None:
+    """What the API made once and only once for this block of the model's."""
+    if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+        return None
+    kind = block["type"]
+    value = block.get(_MARKS.get(kind, ""))
+    return f"{kind}:{value}" if isinstance(value, str) and value else None
+
+
+def remember_origin(history: History, scope: str, block: object) -> None:
+    """Note that the conversation `scope` produced this response block."""
+    if mark := _mark(block):
+        history.remember_sent(_ORIGINS, mark, scope)  # the first one stays
+
+
+def inherit(history: History, scope: str, body: object) -> History:
+    """`history` for a request of `scope`: when `body` repeats blocks another conversation
+    produced (it was forked from it), that one's records answer what `scope` doesn't know."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    parents: dict[str, None] = {}  # ordered: the latest block's first
+    for message in reversed(messages if isinstance(messages, list) else []):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        for block in reversed(content if isinstance(content, list) else []):
+            mark = _mark(block)
+            origin = history.sent(_ORIGINS, mark) if mark else None
+            if origin is not None and origin != scope:
+                parents[origin] = None
+    return _Forked(history, scope, tuple(parents)) if parents else history
+
+
+class _Forked:
+    """`contracts.History` of a forked conversation. What is found in a parent is copied, so the
+    fork keeps it after compaction has removed the blocks that led there."""
+
+    def __init__(self, history: History, scope: str, parents: tuple[str, ...]) -> None:
+        self._history = history
+        self._scope = scope
+        self._parents = parents
+
+    def __repr__(self) -> str:
+        return f"_Forked(parents={len(self._parents)})"
+
+    def _in_parents(self, scope: str, find: Callable[[str], object]) -> object:
+        base, sep, rest = scope.partition("\0")  # a scope may carry a kind of row
+        if base != self._scope:
+            return None
+        found = (find(parent + sep + rest) for parent in self._parents)
+        return next((value for value in found if value is not None), None)
+
+    def sent(self, scope: str, text: str) -> str | None:
+        value = self._history.sent(scope, text)
+        if value is None:
+            value = self._in_parents(scope, lambda s: self._history.sent(s, text))
+            if value is not None:
+                self._history.remember_sent(scope, text, value)
+        return value
+
+    def remember_sent(self, scope: str, text: str, sent: str) -> None:
+        self._history.remember_sent(scope, text, sent)
+
+    def original_text(self, scope: str, position: bytes, restored: str) -> str | None:
+        value = self._history.original_text(scope, position, restored)
+        if value is None:
+            value = self._in_parents(
+                scope, lambda s: self._history.original_text(s, position, restored)
+            )
+            if value is not None:
+                self._history.remember_text(scope, position, restored, value)
+        return value
+
+    def remember_text(self, scope: str, position: bytes, restored: str, original: str) -> None:
+        self._history.remember_text(scope, position, restored, original)
+
+    def original_input(self, scope: str, tool_use_id: str) -> Json | None:
+        value = self._history.original_input(scope, tool_use_id)
+        if value is None:
+            value = self._in_parents(scope, lambda s: self._history.original_input(s, tool_use_id))
+            if value is not None:
+                self._history.remember_input(scope, tool_use_id, value)
+        return value
+
+    def remember_input(self, scope: str, tool_use_id: str, original: Json) -> None:
+        self._history.remember_input(scope, tool_use_id, original)
+
+    def commit(self) -> None:
+        self._history.commit()
 
 
 # ── Creating and checking the file ────────────────────────────────────────────

@@ -5,6 +5,8 @@ arguments of its tool calls, so it works on real files. Everything else passes t
 came: thinking and redacted thinking (the API checks their signature), server-side tools,
 blocks and events this module does not know.
 
+A `tool_use.name` that the request translated (`tool_names`, MCP tools) is mapped back exactly.
+
 Both forms remember what the model wrote, so the next request can send exactly that back
 (`History`, design §7): the original of each text block under its place in the conversation (the
 `Chain` digest before it), and the original `input` of each tool call under its id. The chain is
@@ -24,8 +26,10 @@ from typing import Any
 from veil.engine.matcher import Engine
 from veil.errors import VeilError
 from veil.proxy.contracts import Chain, History, Json, Refused
+from veil.proxy.history import remember_origin
 from veil.proxy.restorer import TextRestorer
 from veil.proxy.sse import SSEEvent, SSEParser, format_event
+from veil.proxy.toolnames import MCP_PREFIX
 
 _SHELL_CHARS = frozenset("'\"$`\\;&|<>(){}*?[]#~!")
 _SHELL_TOOLS = frozenset({"Bash"})
@@ -79,6 +83,16 @@ def _restore_input(engine: Engine, name: Any, value: Json, path: str) -> Json:
     return _restore_value(engine, value, name in _SHELL_TOOLS, f"{path}.input")
 
 
+def _restore_name(engine: Engine, block: dict, tool_names: dict[str, str]) -> dict:
+    """`block` with the tool's real name. An MCP name the request didn't hold (the model read it
+    in text) goes through the engine, as the text did."""
+    name = block.get("name")
+    if not isinstance(name, str) or not name.startswith(MCP_PREFIX):
+        return block
+    real = tool_names.get(name)
+    return {**block, "name": engine.reverse(name) if real is None else real}
+
+
 def _reject_constant(_: str) -> Any:
     raise ValueError("not JSON")
 
@@ -118,9 +132,11 @@ class _Recorder:
         if not isinstance(block_id, str) or not block_id:
             raise Refused(f"tool call without an id at {path}")
         self._history.remember_input(self._scope, block_id, original)
+        remember_origin(self._history, self._scope, block)
         self._chain.add("assistant", {**block, "input": restored})
 
     def other(self, block: Json) -> None:
+        remember_origin(self._history, self._scope, block)
         self._chain.add("assistant", block)
 
     def commit(self) -> None:
@@ -130,15 +146,29 @@ class _Recorder:
 # ── whole responses ──────────────────────────────────────────────────────────
 
 
-def restore_message(message: Json, engine: Engine, history: History, scope: str, chain: Chain):
+def restore_message(
+    message: Json,
+    engine: Engine,
+    history: History,
+    scope: str,
+    chain: Chain,
+    tool_names: dict[str, str] | None = None,
+):
     """A non-streaming response, restored. Raises `Refused` when it must not be delivered."""
     try:
-        return _restore_message(message, engine, history, scope, chain)
+        return _restore_message(message, engine, history, scope, chain, tool_names or {})
     except Refused as exc:
         raise Refused(f"{exc.safe_message}; response not delivered") from None
 
 
-def _restore_message(message: Json, engine: Engine, history: History, scope: str, chain: Chain):
+def _restore_message(
+    message: Json,
+    engine: Engine,
+    history: History,
+    scope: str,
+    chain: Chain,
+    tool_names: dict[str, str],
+):
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, list):
         raise Refused("response has no content list")
@@ -154,6 +184,7 @@ def _restore_message(message: Json, engine: Engine, history: History, scope: str
         elif kind == "tool_use":
             original = block.get("input", {})
             restored = _restore_input(engine, block.get("name"), original, path)
+            block = _restore_name(engine, block, tool_names)
             recorder.tool_use(block, original, restored, path)
             blocks.append({**block, "input": restored})
         elif isinstance(block, dict):
@@ -209,8 +240,16 @@ class StreamRestorer:
     """A response stream, restored event by event. `feed` takes the bytes as they arrive from the
     API and returns the bytes for the client; the output may be empty (text is being held)."""
 
-    def __init__(self, engine: Engine, history: History, scope: str, chain: Chain) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        history: History,
+        scope: str,
+        chain: Chain,
+        tool_names: dict[str, str] | None = None,
+    ) -> None:
         self._engine = engine
+        self._tool_names = tool_names or {}
         self._recorder = _Recorder(history, scope, chain)
         self._parser = SSEParser()
         self._blocks: dict[int, Any] = {}
@@ -325,16 +364,22 @@ class StreamRestorer:
             start = event.with_data(_dump({**body, "content_block": {**block, "text": ""}}))
             return start + self._text_delta(index, released)
         if kind == "tool_use":
-            tool = _Tool(block)
+            named = _restore_name(self._engine, block, self._tool_names)
+            tool = _Tool(named)
             self._blocks[index] = tool
+            if named is not block:
+                body = {**body, "content_block": named}
+                event_bytes = event.with_data(_dump(body))
+            else:
+                event_bytes = event.raw
             if tool.start_carried:  # the input is already here: restore it in place
                 restored = _restore_input(
                     self._engine, block.get("name"), tool.initial, f"content_block[{index}]"
                 )
                 return event.with_data(
-                    _dump({**body, "content_block": {**block, "input": restored}})
+                    _dump({**body, "content_block": {**named, "input": restored}})
                 )
-            return event.raw
+            return event_bytes
         if kind == "thinking":
             self._blocks[index] = _Thinking(block)
         else:  # redacted_thinking, server_tool_use, server tool results, unknown: unchanged

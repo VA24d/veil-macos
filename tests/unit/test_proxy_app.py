@@ -107,6 +107,15 @@ def streaming(*pieces: str):
     return lambda request: httpx.Response(200, headers=headers, content=text_stream(*pieces))
 
 
+def with_friend(engine, real: str, fake: str) -> Engine:
+    """The persona after an edit: one more friend."""
+    text = FIXTURE.read_text(encoding="utf-8")
+    friend = "  - { real: Ravi Kumar, fake: Om Prakash, relation: friend }"
+    assert friend in text
+    new = f"{friend}\n  - {{ real: {real}, fake: {fake}, relation: friend }}"
+    return Engine(build_lexicon(flatten(parse_persona(load_yaml(text.replace(friend, new))))))
+
+
 # ── access ────────────────────────────────────────────────────────────────────
 
 
@@ -354,3 +363,214 @@ def test_without_a_session_id_the_first_message_decides(user):
 
     assert scope("a") == scope("a") != scope("b")
     assert proxy_app.scope_of(None, {}).startswith("first:")
+
+
+# ── MCP tool names ────────────────────────────────────────────────────────────
+
+PUSH, PUSH_SENT = "mcp__jane-doe-dev__push", "mcp__alex-smith-dev__push"  # the latter: also real
+
+
+def tools(*names: str) -> list[dict]:
+    return [{"name": n, "description": "x", "input_schema": {"type": "object"}} for n in names]
+
+
+def answering(streamed: bool, *blocks: dict):
+    """A fake API answer with these content blocks, streamed or not. Text and tool input are cut
+    into small pieces."""
+    if not streamed:
+        message = {"type": "message", "role": "assistant", "content": list(blocks)}
+        return lambda request: httpx.Response(200, json=message)
+    events: list[dict] = [{"type": "message_start", "message": {"id": "msg_1", "content": []}}]
+    for i, block in enumerate(blocks):
+        start, pieces = dict(block), []
+        if block["type"] == "text":
+            start["text"], field, kind, value = "", "text", "text_delta", block["text"]
+        elif block["type"] == "tool_use":
+            start["input"], field, kind = {}, "partial_json", "input_json_delta"
+            value = json.dumps(block["input"])
+        else:  # thinking
+            start["signature"] = ""
+            field, kind, value = "signature", "signature_delta", block["signature"]
+        step = len(value) if block["type"] == "thinking" else 7
+        pieces = [value[at : at + step] for at in range(0, len(value), step)]
+        events.append({"type": "content_block_start", "index": i, "content_block": start})
+        events += [
+            {"type": "content_block_delta", "index": i, "delta": {"type": kind, field: piece}}
+            for piece in pieces
+        ]
+        events.append({"type": "content_block_stop", "index": i})
+    events.append({"type": "message_stop"})
+    headers = {"content-type": "text/event-stream"}
+    return lambda request: httpx.Response(200, headers=headers, content=sse(*events))
+
+
+def blocks_of(answer: httpx.Response) -> list[dict]:
+    """The client's view of an answer's content, streamed or not."""
+    if not answer.headers["content-type"].startswith("text/event-stream"):
+        return answer.json()["content"]
+    blocks: dict[int, dict] = {}
+    inputs: dict[int, str] = {}
+    for line in answer.content.decode().splitlines():
+        if line[:6] != "data: ":
+            continue
+        event = json.loads(line[6:])
+        assert event["type"] != "error", event
+        if event["type"] == "content_block_start":
+            blocks[event["index"]] = dict(event["content_block"])
+        elif event["type"] == "content_block_delta":
+            delta, block = event["delta"], blocks[event["index"]]
+            if delta["type"] == "text_delta":
+                block["text"] += delta["text"]
+            elif delta["type"] == "signature_delta":
+                block["signature"] += delta["signature"]
+            else:
+                inputs[event["index"]] = inputs.get(event["index"], "") + delta["partial_json"]
+    for i, fragments in inputs.items():
+        blocks[i]["input"] = json.loads(fragments)
+    return [blocks[i] for i in sorted(blocks)]
+
+
+def call(block_id: str, name: str, **arguments) -> dict:
+    return {"type": "tool_use", "id": block_id, "name": name, "input": arguments}
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_an_mcp_tool_named_after_the_user_works_everywhere(engine, streamed):
+    sent = PUSH_SENT
+    rig = Rig(engine, answering(streamed, call("toolu_2", sent, query=f"select:{sent}")))
+    reference = {"type": "tool_reference", "tool_name": PUSH}
+    result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": [reference]}
+    body = ask(
+        "go",
+        stream=streamed,
+        system=f"Use {PUSH} to publish.",
+        tools=tools(PUSH, "Read"),
+        tool_choice={"type": "tool", "name": PUSH},
+    )
+    body["messages"] += [
+        {"role": "assistant", "content": [call("toolu_1", PUSH)]},
+        {"role": "user", "content": [result]},
+    ]
+    answer = rig.send(body=body)
+    out = rig.sent
+    assert "jane" not in json.dumps(out).lower()
+    assert [t["name"] for t in out["tools"]] == [sent, "Read"]
+    assert out["tool_choice"]["name"] == sent
+    assert out["system"] == f"Use {sent} to publish."
+    assert out["messages"][1]["content"][0]["name"] == sent
+    assert out["messages"][2]["content"][0]["content"][0]["tool_name"] == sent
+    (block,) = blocks_of(answer)
+    assert (block["name"], block["input"]) == (PUSH, {"query": f"select:{PUSH}"})
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_name_that_is_already_the_fake_collides_and_both_still_work(engine, streamed):
+    other = PUSH_SENT + "_2"
+    answer = answering(
+        streamed,
+        {"type": "text", "text": f"I call {other} then {PUSH_SENT}."},
+        call("toolu_1", other, query=f"select:{other},{PUSH_SENT}"),
+        call("toolu_2", PUSH_SENT),
+    )
+    rig = Rig(engine, answer)
+    body = ask("go", stream=streamed, system=f"{PUSH} | {PUSH_SENT}", tools=tools(PUSH, PUSH_SENT))
+    text, first, second = blocks_of(rig.send(body=body))
+    # The name that is sent as it is keeps itself; the translated one makes way.
+    assert [t["name"] for t in rig.sent["tools"]] == [other, PUSH_SENT]
+    assert rig.sent["system"] == f"{other} | {PUSH_SENT}"
+    assert (first["name"], second["name"]) == (PUSH, PUSH_SENT)
+    assert first["input"] == {"query": f"select:{PUSH},{PUSH_SENT}"}
+    assert text["text"] == f"I call {PUSH} then {PUSH_SENT}."
+
+
+def test_a_sent_name_stays_the_same_when_a_colliding_tool_appears_later(engine):
+    rig = Rig(engine, answering(False, call("toolu_1", PUSH_SENT)))
+    rig.send(body=ask("go", tools=tools(PUSH)))
+    assert rig.sent["tools"][0]["name"] == PUSH_SENT
+    answer = rig.send(body=ask("go", tools=tools(PUSH_SENT, PUSH)))
+    assert [t["name"] for t in rig.sent["tools"]] == [PUSH_SENT + "_2", PUSH_SENT]
+    assert blocks_of(answer)[0]["name"] == PUSH
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_names_that_grow_past_64_characters_are_cut_and_kept_apart(engine, streamed):
+    real = ["mcp__doe__" + "x" * 53 + end for end in "ab"]  # 64, and "Smith" is 2 longer
+    sent = ["mcp__smith__" + "x" * 52, "mcp__smith__" + "x" * 50 + "_2"]
+    rig = Rig(engine, answering(streamed, call("t1", sent[1]), call("t2", sent[0])))
+    answer = rig.send(body=ask("go", stream=streamed, tools=tools(*real)))
+    names = [t["name"] for t in rig.sent["tools"]]
+    assert names == sent
+    assert all(len(name) <= 64 for name in names)
+    assert [b["name"] for b in blocks_of(answer)] == [real[1], real[0]]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_sensitive_term_in_a_name_is_generalized_and_comes_back(engine, streamed):
+    real, sent = "mcp__asthma__log", "mcp__a_chronic_condition__log"
+    rig = Rig(engine, answering(streamed, call("t1", sent)))
+    body = ask("go", stream=streamed, system=f"Call {real}. I have asthma.", tools=tools(real))
+    (block,) = blocks_of(rig.send(body=body))
+    assert rig.sent["tools"][0]["name"] == sent
+    assert rig.sent["system"] == f"Call {sent}. I have a chronic condition."
+    assert block["name"] == real
+
+
+def test_a_name_that_is_not_an_mcp_name_is_still_refused(engine):
+    rig = Rig(engine)
+    assert rig.send(body=ask("hi", tools=tools("Jane"))).status_code == 400
+    assert not rig.requests
+
+
+# ── forked sessions ───────────────────────────────────────────────────────────
+
+FORK = "00000000-0000-4000-8000-000000000002"
+
+
+def fork(session: str) -> dict:
+    return {"x-claude-code-session-id": session}
+
+
+def turn(history, answer, streamed: bool, first: dict) -> tuple[list[dict], list[dict]]:
+    """One request of session SESSION; returns the messages the client holds afterwards and the
+    blocks it was shown."""
+    rig = Rig(history[0], answer, history[1])
+    shown = blocks_of(rig.send(body={**first, "stream": streamed}))
+    return [*first["messages"], {"role": "assistant", "content": shown}], shown
+
+
+@pytest.mark.parametrize("anchor", ["thinking", "tool_use"])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_forked_session_replays_its_parents_records(engine, streamed, anchor):
+    history = MemoryHistory()
+    mark = (
+        {"type": "thinking", "thinking": "", "signature": "sig-1"}
+        if anchor == "thinking"
+        else call("toolu_1", "Read", file_path="/home/alexs/notes")
+    )
+    wrote = {"type": "text", "text": "Thanks, Doe."}  # translating it again gives "Smith"
+    answer = answering(streamed, mark, wrote)
+    messages, _ = turn((engine, history), answer, streamed, ask("I am Jane at Quillon"))
+    messages.append({"role": "user", "content": "go on"})
+
+    changed = with_friend(engine, "Quillon", "Zork")  # the persona has changed since
+    for session in (FORK, FORK.replace("2", "3")):
+        rig = Rig(changed, history=history)
+        rig.send(body={"model": "m", "messages": messages}, headers=fork(session))
+        assert rig.sent["messages"][0]["content"] == "I am Alex at Quillon"
+        assert rig.sent["messages"][1]["content"][1]["text"] == "Thanks, Doe."
+        messages = [*messages, {"role": "assistant", "content": "ok"}]  # a fork of the fork
+
+
+def test_an_unrelated_conversation_does_not_get_another_ones_records(engine):
+    history = MemoryHistory()
+    wrote = {"type": "text", "text": "Thanks, Doe."}
+    for signature in ({"type": "thinking", "thinking": "", "signature": "sig-1"}, None):
+        answer = answering(False, *([signature] if signature else []), wrote)
+        turn((engine, history), answer, False, ask("hi"))
+    other = [*ask("hi")["messages"], {"role": "assistant", "content": [wrote]}]
+    mine = {"type": "thinking", "thinking": "", "signature": "sig-of-another"}
+    for blocks in ([wrote], [mine, wrote]):
+        rig = Rig(engine, history=history)
+        other[1]["content"] = blocks
+        rig.send(body={"model": "m", "messages": other}, headers=fork(FORK))
+        assert rig.sent["messages"][1]["content"][-1]["text"] == "Thanks, Smith."

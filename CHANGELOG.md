@@ -8,6 +8,13 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Fixed
 
+- Proxy: an MCP tool whose name holds a persona detail no longer makes every request fail (#24).
+  The name is translated in `tools`, `tool_choice`, earlier tool calls, tool references and text,
+  and the model's calls are mapped back to the real name, streamed or not. A name that would
+  clash with another tool, or exceed 64 characters, is cut and numbered.
+- Proxy: a forked session (`--fork-session`) now reads its parent's encrypted record, so earlier
+  turns are sent as they were instead of being translated again (#24). The parent is found by the
+  thinking signatures and tool call ids the fork repeats, which only one conversation can have.
 - `veil persona check` now takes `fold` into account (#79). A fake that holds a real name only
   once look-alikes or accents are folded away (`Jane` with `fold: [accents]`, and a fake
   `Jané Holt`) is reported as E014 (E012 when the whole fake folds onto it), because the engine

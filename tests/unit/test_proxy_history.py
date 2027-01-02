@@ -16,7 +16,7 @@ from veil.crypto import age
 from veil.errors import Busy, DecryptFailed, StorageError, UnsafeEnvironment, VeilError
 from veil.proxy import history as history_mod
 from veil.proxy.contracts import MemoryHistory
-from veil.proxy.history import KEEP_DAYS, StoredHistory
+from veil.proxy.history import KEEP_DAYS, StoredHistory, inherit, remember_origin
 
 IDENTITY = age.generate_identity()
 OTHER = age.generate_identity()
@@ -692,3 +692,24 @@ def test_large_values_round_trip(path, clock):
         first.commit()
     with reopen(path, clock) as second:
         assert second.sent("s", big) == big + "!"
+
+
+def test_a_fork_finds_its_parents_records_in_the_stored_history(path, clock):
+    block = {"type": "thinking", "thinking": "", "signature": "sig-1"}
+    body = {"messages": [{"role": "assistant", "content": [block]}]}
+    with StoredHistory(path, IDENTITY, now=clock) as store:
+        remember_origin(store, "session:parent-marker", block)
+        store.remember_sent("session:parent-marker", "Jane", "Alex")
+        store.remember_input("session:parent-marker", "toolu_1", {"a": "Alex"})
+        store.commit()
+    for leaked in (b"parent-marker", b"sig-1", b"toolu_1"):
+        assert leaked not in path.read_bytes()
+    with reopen(path, clock) as store:
+        forked = inherit(store, "session:fork", body)
+        assert forked.sent("session:fork", "Jane") == "Alex"
+        assert forked.original_input("session:fork", "toolu_1") == {"a": "Alex"}
+        assert (
+            inherit(store, "session:other", {"messages": []}).sent("session:other", "Jane") is None
+        )
+        forked.commit()
+        assert store.sent("session:fork", "Jane") == "Alex"  # copied: survives compaction
