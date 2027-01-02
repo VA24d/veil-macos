@@ -99,6 +99,16 @@ eval "$(veil env)" && claude  # in another
 Claude Code works on your real files; the API sees the persona. Read the limits first:
 [`docs/proxy.md`](docs/proxy.md).
 
+## Claude Code in a sandbox: `veil sandbox`
+
+```bash
+npm install -g @anthropic-ai/sandbox-runtime@0.0.84   # optional tool it needs
+veil sandbox --check                                  # shows what is blocked
+veil sandbox                                          # Claude Code sees only this project
+```
+
+Details and limits: [`docs/sandbox.md`](docs/sandbox.md).
+
 ## Coding agents: `veil agent-guard`
 
 ```bash

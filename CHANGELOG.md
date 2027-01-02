@@ -31,6 +31,13 @@ Changes in the veil-macos fork of Project Veil by Aryanil Panja.
 
 ### Added
 
+- `veil sandbox` (macOS): runs all of Claude Code in one sandbox that can read and change only the
+  project and reach only the hosts it needs; behind `veil proxy`, the proxy is the only way to the
+  API. `veil sandbox --check` tries to get out and shows what was blocked. Needs Anthropic's
+  sandbox-runtime, which is optional. See `docs/sandbox.md`.
+- `veil agent-guard install`: Claude Code refuses to start when its sandbox can't
+  (`failIfUnavailable`), and sandboxed commands can't read the sign-ins of AWS, Azure, Google Cloud,
+  Kubernetes, Docker, npm and git. Run `install` again to get this.
 - `veil persona check` warning W116: a fake that is a common word (`AS`, `Will`, `Max`). Restoring a
   reply would change that word everywhere, in code too.
 - `veil proxy` and `veil env` (experimental): a local proxy that hides your details in what Claude

@@ -60,8 +60,10 @@ to `veil agent-guard install` once you know the rules fit your workflow.
 - `.claude/settings.json`: merges deny rules, the OS sandbox and four hooks into what is
   already there. Your own rules and hooks stay.
   - Sandbox: shell commands run sandboxed, with no unsandboxed escape
-    (`allowUnsandboxedCommands: false`), network only to PyPI and GitHub, and no reads of
-    `~/.ssh`, `~/.gnupg`, `~/.config/gh`, the Keychain, or veil's config, encrypted store
+    (`allowUnsandboxedCommands: false`). If the sandbox can't start, Claude Code doesn't either
+    (`failIfUnavailable: true`). Network only to PyPI and GitHub, and no reads of
+    `~/.ssh`, `~/.gnupg`, `~/.config/gh`, the sign-ins of AWS, Azure, Google Cloud, Kubernetes,
+    Docker, npm and git (`~/.netrc`, `~/.git-credentials`), the Keychain, or veil's config, encrypted store
     (`~/.local/share/veil`) and runtime directory (`/run/user/*/veil`, where plaintext lives
     on Linux).
   - `disableBypassPermissionsMode`: the agent can't be switched to skip-all-permissions.
@@ -374,6 +376,8 @@ only at claude.ai/settings/data-privacy-controls.
 - The sandbox covers files and network for the commands it runs. It does not cover everything
   the hook covers. The pre-tool hook matches commands and paths; a program can write files in
   ways no pattern list covers. The Stop review then sees the result in the diff.
+- The guard's sandbox covers shell commands only. On macOS, [`veil sandbox`](sandbox.md) puts all of
+  Claude Code in one, the file tools, hooks and MCP servers included, and blocks the clipboard.
 - The clipboard is the hook's job alone. Claude Code's sandbox restricts files and network; it
   does not block clipboard access (the Wayland socket, the macOS pasteboard). The deny rules
   and the hook are the only layer there, so the bypasses below apply to the clipboard in full.

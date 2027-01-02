@@ -98,6 +98,30 @@ def build_parser() -> argparse.ArgumentParser:
         proxy_cmd = commands.add_parser(name, help=help_text)
         proxy_cmd.add_argument("--port", type=_port, default=8787, help="local port (default 8787)")
 
+    if mac:
+        sandbox = commands.add_parser(
+            "sandbox",
+            help="run Claude Code with only this project's files and a short list of hosts",
+            description="Run all of Claude Code inside one sandbox: it can read and change the "
+            "project, and reach only the hosts it needs. Put Claude Code's own arguments after --.",
+        )
+        sandbox.add_argument(
+            "--project", type=Path, default=Path(), metavar="DIR", help="default: this directory"
+        )
+        sandbox.add_argument(
+            "--allow-host", action="append", default=[], metavar="HOST", help="e.g. pypi.org"
+        )
+        sandbox.add_argument(
+            "--read", action="append", default=[], type=Path, metavar="PATH", help="also readable"
+        )
+        sandbox.add_argument(
+            "--write", action="append", default=[], type=Path, metavar="PATH", help="also writable"
+        )
+        sandbox.add_argument(
+            "--check", action="store_true", help="try to get out, show what was blocked, and stop"
+        )
+        sandbox.add_argument("arguments", nargs="*", metavar="-- ARG", help="for Claude Code")
+
     clip = commands.add_parser("clip", help="sanitize or restore the clipboard (plain text only)")
     clip_commands = clip.add_subparsers(dest="clip_command", metavar="SUBCOMMAND")
     for name, help_text in (
@@ -422,6 +446,17 @@ def run(argv: Sequence[str] | None) -> int:
         return _text_command(args)
     if args.command in ("proxy", "env"):
         return _proxy_command(args)
+    if args.command == "sandbox":
+        from veil import sandbox
+
+        return sandbox.run(
+            args.project,
+            args.arguments,
+            hosts=args.allow_host,
+            read=args.read,
+            write=args.write,
+            only_check=args.check,
+        )
     if args.command == "install-shortcuts":
         return _shortcuts_command(args)
     if args.command == "menubar":
