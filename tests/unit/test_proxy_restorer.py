@@ -265,7 +265,9 @@ class TestWindows:
         # has passed, so what is held stays about one window long
         text = "kepler x " * 60
         _, held = run(tight, list(text))
-        assert max(held) <= 12 + 16 + len("kepler x ") + 8
+        # "kepler" counts one unit, so nine characters are four units (#83)
+        window = 12 + 16 + len("second year")  # the window and the restorer's slack
+        assert max(held) <= window * len("kepler x ") // 4 + len("kepler x ") + 8
 
     def test_marks_between_the_base_letter_and_the_name(self, engine):
         # "q" + 14 combining acutes + "Alex Smith": the base letter of the marks sets the boundary
@@ -451,6 +453,35 @@ class TestCost:
         elapsed = time.process_time() - start
         assert "".join(out) == engine.reverse(text)
         assert elapsed < 6.0, f"{elapsed:.2f}s of CPU"
+
+
+# #83: a guarded name counts one unit in either spelling, also where it is left alone, so a
+# window holds far more characters than units.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cygnus " + "orion " * 60 + "ssh",  # the keyword is 365 characters after the name
+        "ssh " + "orion " * 60 + "cygnus and more",  # and before it
+        "ssh " + "orion " * 60 + "nothing " * 3 + "cygnus " + "lyra " * 40 + "cygnus",
+    ],
+)
+@pytest.mark.parametrize("size", [1, 7, 64])
+def test_many_guarded_names_in_one_window(text, size):
+    engine = Engine(
+        build_lexicon(
+            flatten(
+                parse_persona(
+                    load_yaml(
+                        'version: "1"\ninfra:\n  clusters:\n'
+                        "    - { real: orion, fake: kepler, contexts: [ssh] }\n"
+                        "    - { real: lyra, fake: cygnus, contexts: [ssh] }\n"
+                    )
+                )
+            )
+        )
+    )
+    assert "lyra" in engine.reverse(text)
+    check(engine, text, [text[i : i + size] for i in range(0, len(text), size)])
 
 
 def test_released_text_is_not_cut_into_a_longer_form():

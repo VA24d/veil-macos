@@ -19,7 +19,9 @@ first point that could still change. Something can still change when:
   or kept depending on the next visible character;
 - a form with `contexts` has no settled answer until its window has passed (a keyword may arrive
   up to the window later; earlier text counts too, so some of what was released is kept in
-  `left`). Such a form is held from its start, for as long as the window requires.
+  `left`). Such a form is held from its start, for as long as the window requires. A guarded
+  name in either spelling counts one unit (context.py), so a real one is held like a form
+  while it is forming, and counted as one once it is released.
 
 Nothing is re-run over the whole text: `left` is cut to what the context window needs, and `held`
 is normally a word. When in doubt the restorer holds back; the property tests in
@@ -52,6 +54,7 @@ class _Plan:
     guarded: PatternIndex | None  # forms with `contexts`
     guarded_forms: tuple[Form, ...]
     window: int  # the longest context window of any guarded form
+    names_longest: int  # the longest guarded name, either spelling
 
 
 _plans: "weakref.WeakKeyDictionary[Engine, _Plan]" = weakref.WeakKeyDictionary()
@@ -65,7 +68,10 @@ def _plan_for(engine: Engine) -> _Plan:
     plan = _plans.get(engine)
     if plan is None:
         matcher = engine.reverse_matcher
+        # Guarded names of both sides: a real one forming changes the count like a fake one.
+        names = {canon(s) for s in matcher.guarded} - {""}
         keys = {canon(f.variant.real) for f in matcher.forms} | {canon(s) for s in matcher.skip}
+        keys |= names
         keys.discard("")
         guarded = tuple(f for f in matcher.forms if f.entity.contexts)
         words = {canon(k) for f in guarded for k in f.entity.contexts if k.strip()}
@@ -80,6 +86,7 @@ def _plan_for(engine: Engine) -> _Plan:
             PatternIndex([f.variant.real for f in guarded]) if guarded else None,
             guarded,
             max((window_of(f.entity) for f in guarded), default=0),
+            max(map(len, names), default=0),
         )
         _plans[engine] = plan
     return plan
@@ -100,7 +107,8 @@ class TextRestorer:
         # isn't one. Longer than any form, a false match there ends before the held text.
         self._keep = self._plan.forms_longest + _SHORT
         # units of left context kept
-        self._need = max(self._plan.window + _MARGIN + 8, self._keep, 96)
+        plan = self._plan
+        self._need = max(plan.window + _MARGIN + plan.names_longest + 8, self._keep, 96)
 
     def __repr__(self) -> str:
         return f"TextRestorer(held={len(self._held)})"
@@ -127,7 +135,8 @@ class TextRestorer:
         left = self._long_left() if self._plan.guarded else self._short
         text = left + held
         matches = self._matcher.find(text)
-        self._remember(text, len(left), len(text), matches)
+        names = self._matcher.guarded_spans(Mapped(text))
+        self._remember(text, len(left), len(text), _one_unit(matches, names))
         return _apply(text, len(left), len(text), matches)
 
     # ── release ──────────────────────────────────────────────────────────────
@@ -152,13 +161,14 @@ class TextRestorer:
             mapped = Mapped(settled)
             guarded = _guarded_hits(plan, mapped, off)
         matches = self._matcher.find(settled)
-        cut, wait = self._cut(settled, mapped, off, matches, guarded)
+        names = self._matcher.guarded_spans(mapped)
+        cut, wait = self._cut(settled, mapped, off, matches, guarded, names)
         self._gate = len(text) - off + wait if wait else 0
         if cut <= off:
             return ""
         self._gate = len(text) - cut + wait if wait else 0
         out = _apply(text, off, cut, matches)
-        self._remember(text, off, cut, matches)
+        self._remember(text, off, cut, _one_unit(matches, names))
         self._held = text[cut:]
         return out
 
@@ -169,6 +179,7 @@ class TextRestorer:
         off: int,
         matches: list[RawMatch],
         guarded: list[tuple[int, int, int]],
+        names: list[tuple[int, int]],
     ) -> tuple[int, int]:
         """The offset up to which `settled` can be released (at least `off`, the held start),
         and, when a guarded form's window is what holds the rest back, how many more characters
@@ -185,7 +196,10 @@ class TextRestorer:
         # a guarded form is held while a keyword could still arrive within its window.
         items = [(m.start, m.end, 0) for m in matches if m.start >= off]
         items += [g for g in guarded if g[0] >= off]
-        units = _unit_offsets(settled, matches) if guarded else None
+        units = _unit_offsets(settled, _one_unit(matches, names)) if guarded else None
+        # A name still forming at the end can turn its letters into one unit. The tail rule
+        # holds those it can see; `names_longest` covers a look-alike spelling (`fold`).
+        slack = _MARGIN + plan.names_longest
         wait = 0
         for start, end, window in sorted(items, reverse=True):
             if start >= cut:
@@ -193,8 +207,8 @@ class TextRestorer:
             seen = units[known_end] - units[end] if window else 0
             if end > cut:
                 cut, wait = start, 0
-            elif window and seen <= window + _MARGIN:
-                cut, wait = start, window + _MARGIN + 1 - seen
+            elif window and seen <= window + slack:
+                cut, wait = start, window + slack + 1 - seen
         return max(cut, off), wait
 
     # ── context kept for the matcher ─────────────────────────────────────────
@@ -202,17 +216,19 @@ class TextRestorer:
     def _long_left(self) -> str:
         return "".join(text for text, _ in self._left)
 
-    def _remember(self, text: str, off: int, cut: int, matches: list[RawMatch]) -> None:
-        """Keep what was released as context. `matches` count one unit each, the rest one per
+    def _remember(self, text: str, off: int, cut: int, spans: list[tuple[int, int]]) -> None:
+        """Keep what was released as context. `spans` count one unit each, the rest one per
         character, as in the engine's context windows (context.py)."""
         pos = off
-        for m in matches:
-            if m.start < off or m.end > cut:
-                continue  # not in the released part (a match never crosses either edge)
-            if m.start > pos:
-                self._push(text[pos : m.start], None)
-            self._push(text[m.start : m.end], 1)
-            pos = m.end
+        for start, end in spans:
+            if end <= pos or start >= cut:
+                continue  # not in the released part
+            if start > pos:
+                self._push(text[pos:start], None)
+                pos = start
+            # a span counted with an earlier release adds nothing now
+            self._push(text[pos : min(end, cut)], 1 if start >= off else 0)
+            pos = min(end, cut)
         if pos < cut:
             self._push(text[pos:cut], None)
         self._short = _tail(self._short + text[off:cut], self._keep)
@@ -260,15 +276,26 @@ def _length(text: str) -> int:
     return len(text) if text.isascii() else sum(not _continues(ch) for ch in text)
 
 
-def _unit_offsets(text: str, matches: list[RawMatch]) -> list[int]:
+def _one_unit(matches: list[RawMatch], names: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The spans that count one unit: matches and guarded names, overlapping ones joined. The
+    engine never joins more than that, so the restorer never counts more than it does."""
+    spans: list[tuple[int, int]] = []
+    for start, end in sorted([*((m.start, m.end) for m in matches), *names]):
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    return spans
+
+
+def _unit_offsets(text: str, spans: list[tuple[int, int]]) -> list[int]:
     """units[i] = length of `text[:i]` in the engine's context units (context.py): one per
-    character, one per replaced span. Marks count nothing and a ligature one, so this is never
-    more than the engine counts (waiting stays on the safe side)."""
+    character, one per span of `_one_unit`. Marks count nothing and a ligature one, so this is
+    never more than the engine counts (waiting stays on the safe side)."""
     weight = [1] * len(text) if text.isascii() else [0 if _continues(ch) else 1 for ch in text]
-    for m in matches:
-        if not m.form.entity.contexts:  # the engine counts only the unguarded forms as spans
-            weight[m.start : m.end] = [0] * (m.end - m.start)
-            weight[m.start] = 1
+    for start, end in spans:
+        weight[start:end] = [0] * (end - start)
+        weight[start] = 1
     units = [0] * (len(text) + 1)
     total = 0
     for i, w in enumerate(weight):
